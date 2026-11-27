@@ -4,6 +4,7 @@ dependencies:
     - name: idf
       version: '>=6.0.1'
     - name: espressif/cjson
+      public: true
       version: ^1.7.19
     source:
       path: components/configuration
@@ -44,7 +45,7 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 6.0.1
+    version: 6.1.1
   mqtt5_connection:
     dependencies:
     - name: idf
@@ -89,6 +90,6 @@ direct_dependencies:
 - mqtt5_connection
 - state
 - wifi_utils
-manifest_hash: a443826a024da617945e7d60f92fb7a1742f0180e3e6663db9c29216b86baa89
+manifest_hash: 61d027424fd1208b3a6502803d8e56a46e382b12b752d19872212b3fd3671398
 target: esp32
 version: 3.0.0

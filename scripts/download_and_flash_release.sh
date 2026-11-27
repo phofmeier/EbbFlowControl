@@ -7,9 +7,9 @@
 #   -r, --hard-reset        Perform hard reset and erase NVS partition
 #   -f, --force-download    Force download even if version already exists
 #   -h, --help              Show this help
-# If VERSION is not specified, uses the latest tag
+# If VERSION is not specified, uses the latest published release
 
-set -e
+set -eo pipefail
 
 REPO="phofmeier/EbbFlowControl"
 DEFAULT_PORT="/dev/ttyUSB0"
@@ -45,7 +45,7 @@ while [[ $# -gt 0 ]]; do
             echo "  -f, --force-download    Force download even if version already exists"
             echo "  -h, --help              Show this help"
             echo ""
-            echo "If VERSION is not specified, uses the latest tag"
+            echo "If VERSION is not specified, uses the latest published release"
             exit 0
             ;;
         *)
@@ -61,67 +61,86 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Get version if not specified
-if [ -z "$VERSION" ]; then
-    echo "No version specified, getting latest tag..."
-    VERSION=$(git describe --tags --abbrev=0 2>/dev/null || echo "latest")
-    if [ "$VERSION" = "latest" ]; then
-        echo "Could not determine latest tag from local git, using 'latest'"
-        # get latest version from GitHub API
-        VERSION=$(curl -s "https://api.github.com/repos/$REPO/releases/latest" | grep -oP '"tag_name": "\K(.*)(?=")')
-        if [ -z "$VERSION" ]; then
-            echo "Failed to get latest version from GitHub API"
-            exit 1
-        fi
+mkdir -p "$DOWNLOAD_DIR"
+WORK_DIR=$(mktemp -d "$DOWNLOAD_DIR/.factory.XXXXXX")
+trap 'rm -rf -- "$WORK_DIR"' EXIT
+
+fetch_release() {
+    local endpoint=latest
+    if [[ -n "$1" && "$1" != latest ]]; then
+        endpoint="tags/$(python -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1")"
+    fi
+    curl --silent --show-error --location --output "$WORK_DIR/release.json" \
+        --write-out '%{http_code}' "https://api.github.com/repos/$REPO/releases/$endpoint"
+}
+
+STATUS=$(fetch_release "$VERSION")
+if [[ "$STATUS" == 404 && -n "$VERSION" && "$VERSION" != v && "$VERSION" != latest ]]; then
+    if [[ "$VERSION" == v* ]]; then
+        STATUS=$(fetch_release "${VERSION#v}")
+    else
+        STATUS=$(fetch_release "v$VERSION")
     fi
 fi
+if [[ "$STATUS" != 200 ]]; then
+    echo "Could not resolve GitHub release ${VERSION:-latest} (HTTP $STATUS)." >&2
+    exit 1
+fi
 
-# remove leading 'v' if present
-VERSION="${VERSION#v}"
+RELEASE=$(python - "$WORK_DIR/release.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as metadata:
+    release = json.load(metadata)
+
+for asset in release["assets"]:
+    if asset["name"] == "FactoryBuildFiles.zip":
+        print(release["tag_name"], int(asset["id"]), asset["browser_download_url"], sep="\t")
+        break
+else:
+    sys.exit("The GitHub release has no FactoryBuildFiles.zip asset.")
+PY
+)
+IFS=$'\t' read -r VERSION ASSET_ID DOWNLOAD_URL <<< "$RELEASE"
 
 echo "Using version: $VERSION"
 echo "Serial port: $PORT"
 
-EXTRACT_DIR="$DOWNLOAD_DIR/extracted_$VERSION"
-# Check if version already exists (unless force download is enabled)
-if [ "$FORCE_DOWNLOAD" = false ] && [ -d "$EXTRACT_DIR" ]; then
-    echo "Version $VERSION already downloaded. Use --force-download to re-download."
-    echo "Proceeding with existing download..."
-else
-    ZIP_FILE="FactoryBuildFiles.zip"
-    DOWNLOAD_URL="https://github.com/$REPO/releases/download/$VERSION/$ZIP_FILE"
-
+ZIP_PATH="$DOWNLOAD_DIR/FactoryBuildFiles-$ASSET_ID.zip"
+EXTRACT_DIR="$WORK_DIR/extracted"
+if [[ "$FORCE_DOWNLOAD" == true || ! -f "$ZIP_PATH" ]]; then
     echo "Downloading from: $DOWNLOAD_URL"
+    curl --fail --silent --show-error --location --output "$WORK_DIR/factory.zip" "$DOWNLOAD_URL"
+    ARCHIVE="$WORK_DIR/factory.zip"
+else
+    echo "Using cached factory archive for $VERSION."
+    ARCHIVE="$ZIP_PATH"
+fi
 
-    # Create downloads directory
-    mkdir -p "$DOWNLOAD_DIR"
-
-    ZIP_PATH="$DOWNLOAD_DIR/$ZIP_FILE"
-
-    echo "Downloading $ZIP_FILE..."
-    if ! curl -L -o "$ZIP_PATH" "$DOWNLOAD_URL"; then
-        echo "Failed to download $ZIP_FILE from $DOWNLOAD_URL"
-        exit 1
-    fi
-
-    echo "Download complete."
-
-    # Extract zip
-    echo "Extracting $ZIP_FILE..."
-    mkdir -p "$EXTRACT_DIR"
-    # Unzip always overwrites, no need to clean
-    if ! unzip -o -q "$ZIP_PATH" -d "$EXTRACT_DIR"; then
-        echo "Failed to extract $ZIP_FILE"
-        exit 1
-    fi
-
-    echo "Extracted successfully."
+unzip -q "$ARCHIVE" -d "$EXTRACT_DIR"
+cd "$EXTRACT_DIR/build_factory"
+if ! awk 'NR > 1 && NF {print $2}' flash_project_args |
+    {
+        count=0
+        while IFS= read -r binary; do
+            if [[ ! -f "$binary" ]]; then
+                echo "Factory archive is missing $binary." >&2
+                exit 1
+            fi
+            count=$((count + 1))
+        done
+        [[ "$count" -gt 0 ]]
+    }; then
+    echo "Factory archive has invalid flash arguments." >&2
+    exit 1
+fi
+if [[ "$ARCHIVE" != "$ZIP_PATH" ]]; then
+    mv -f -- "$ARCHIVE" "$ZIP_PATH"
 fi
 
 # Flash all components
 echo "Flashing to ESP32..."
-
-cd "$EXTRACT_DIR/build_factory" || exit 1
 
 if [ "$HARD_RESET" = true ]; then
     echo "Performing hard reset and erasing NVS partition..."

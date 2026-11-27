@@ -67,3 +67,4 @@ managed_components/
 build_*/
 
 venv/
+__pycache__/

@@ -27,18 +27,6 @@
       ]
     }
   },
-  "mounts": [
-    {
-      "source": "${localEnv:HOME}/.config/opencode",
-      "target": "/home/esp/.config/opencode",
-      "type": "bind"
-    },
-    {
-      "source": "${localEnv:HOME}/.local/share/opencode",
-      "target": "/home/esp/.local/share/opencode",
-      "type": "bind"
-    }
-  ],
   "runArgs": [
     "-p=8070:8070"
   ],

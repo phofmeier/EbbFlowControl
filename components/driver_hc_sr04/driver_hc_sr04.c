@@ -7,8 +7,8 @@
 #include "freertos/FreeRTOS.h"
 #include <stdio.h>
 
-#define WAIT_FOR_ECHO_HIGH_TIMEOUT_US 1000000 // 1 second timeout
-#define WAIT_FOR_ECHO_LOW_TIMEOUT_US 1000000  // 1 second timeout
+#define ECHO_TIMEOUT_US                                                        \
+  50000 // Covers the ~23 ms echo at 4 m plus response time
 
 // Speed of sound at 20 °C is approximately 343.2 m/s, which is 0.3432 mm/µs
 // divided by 2 considering round trip.
@@ -49,6 +49,7 @@ esp_err_t hc_sr04_get_distance_mm(float *distance_mm) {
     // ~10 µs trigger pulse — keep in critical section
   }
   ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_set_level(CONFIG_HC_SR04_TRIGGER_PIN, 0));
+  const int64_t echo_deadline = esp_timer_get_time() + ECHO_TIMEOUT_US;
 
   if (gpio_get_level(CONFIG_HC_SR04_ECHO_PIN) == 1) {
     taskEXIT_CRITICAL(&hc_sr04_critical_section_mutex);
@@ -57,10 +58,8 @@ esp_err_t hc_sr04_get_distance_mm(float *distance_mm) {
     return ESP_FAIL;
   }
 
-  const int64_t start_waiting_time = esp_timer_get_time();
   while (gpio_get_level(CONFIG_HC_SR04_ECHO_PIN) == 0) {
-    if (esp_timer_get_time() - start_waiting_time >
-        WAIT_FOR_ECHO_HIGH_TIMEOUT_US) {
+    if (esp_timer_get_time() >= echo_deadline) {
       taskEXIT_CRITICAL(&hc_sr04_critical_section_mutex);
       ESP_LOGE(TAG, "Timeout waiting for echo to go high.");
       hc_sr04_init();
@@ -69,7 +68,7 @@ esp_err_t hc_sr04_get_distance_mm(float *distance_mm) {
   }
   const int64_t echo_start_time = esp_timer_get_time();
   while (gpio_get_level(CONFIG_HC_SR04_ECHO_PIN) == 1) {
-    if (esp_timer_get_time() - echo_start_time > WAIT_FOR_ECHO_LOW_TIMEOUT_US) {
+    if (esp_timer_get_time() >= echo_deadline) {
       taskEXIT_CRITICAL(&hc_sr04_critical_section_mutex);
       ESP_LOGE(TAG, "Timeout waiting for echo to go low");
       hc_sr04_init();

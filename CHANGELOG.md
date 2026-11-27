@@ -1,20 +1,17 @@
 # Changelog
 
-All notable changes to this project will be documented in this file.
-
-Use the following labels:
-
-- `Added` for new features.
-- `Changed` for changes in existing functionality.
-- `Deprecated` for soon-to-be removed features.
-- `Removed` for now removed features.
-- `Fixed` for any bug fixes.
-- `Security` in case of vulnerabilities.
+Record notable changes under `[UNRELEASED]`. Prefix entries with the release impact, for example `[Patch]` or `[Minor]`.
 
 ## [UNRELEASED]
 
+- [Patch] Generate firmware release notes from the tagged changelog and open a changelog pull request after stable releases.
+- [Patch] Bound the level sensor echo wait to prevent watchdog resets when the sensor is disconnected.
 - [Patch] Applied different fixes and small hardening improvements across the firmware (connectivity, updates, configuration, and related tooling).
-- [Patch] Update IDF version to 6.0.1.
+- [Patch] Update the devcontainer and CI toolchain to ESP-IDF 6.1.1.
+- [Patch] Make the devcontainer's OpenCode mounts opt-in and fix its default Docker command.
+- [Patch] Run native pump schedule tests and ESP-IDF configuration and state tests in CI, using QEMU for the ESP-IDF tests.
+- [Patch] Require passing CI before publishing firmware, verify the factory bundle, and support both legacy and v-prefixed release tags when flashing.
+- [Patch] Reset pump schedule tracking at the local date change so midnight cycles can run on consecutive days.
 - [Minor] Add level sensor measuring the level of the nutrition solution.
 - [Patch] Rework data store and remove duplicated code.
 

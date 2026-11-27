@@ -82,8 +82,8 @@ static esp_err_t root_get_handler(httpd_req_t *req) {
       strlen(configuration.network.mqtt_username) +
       strlen(configuration.network.mqtt_password) + //
       40;                                           // MQTT status length
-  const uint32_t root_len =
-      config_page_end - config_page_start; // cppcheck-suppress comparePointers
+  // cppcheck-suppress [comparePointers, subtractPointers]
+  const uint32_t root_len = config_page_end - config_page_start;
   char *html = malloc(root_len + configuration_length + 1);
   if (!html) {
     httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,

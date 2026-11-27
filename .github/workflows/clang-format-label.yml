@@ -21,22 +21,52 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      - name: Checkout PR branch
+      - name: Checkout trusted formatter configuration
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
-          token: ${{ secrets.GITHUB_TOKEN }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install pre-commit
         run: pip install pre-commit
+      - name: Save trusted formatter settings
+        run: |
+          cp .clang-format "$RUNNER_TEMP/clang-format-style"
+          python - "$RUNNER_TEMP" <<'PY'
+          from pathlib import Path
+          import sys
+          import yaml
+
+          temporary_dir = Path(sys.argv[1])
+          config = yaml.safe_load(Path(".pre-commit-config.yaml").read_text())
+          formatter = next(
+              repo for repo in config["repos"]
+              if repo["repo"] == "https://github.com/pre-commit/mirrors-clang-format"
+          )
+          formatter["hooks"] = [{
+              "id": "clang-format",
+              "args": [f"--style=file:{temporary_dir / 'clang-format-style'}"],
+          }]
+          (temporary_dir / "format-pre-commit.yaml").write_text(
+              yaml.safe_dump({"repos": [formatter]})
+          )
+          PY
+      - name: Checkout PR branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
       - name: Run clang-format (pre-commit hook)
         run: |
           # pre-commit exits 1 when hooks rewrite files; run again to verify a stable tree.
-          pre-commit run clang-format --all-files || true
-          pre-commit run clang-format --all-files
+          pre-commit run --config "$RUNNER_TEMP/format-pre-commit.yaml" clang-format --all-files || true
+          pre-commit run --config "$RUNNER_TEMP/format-pre-commit.yaml" clang-format --all-files
       - name: Commit and push if changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -45,7 +75,8 @@ jobs:
             echo "No clang-format changes."
           else
             git commit -m "Apply clang-format"
-            git push origin "HEAD:refs/heads/${{ github.event.pull_request.head.ref }}"
+            git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              push origin "HEAD:refs/heads/$PR_HEAD_BRANCH"
           fi
       - name: Remove format label
         if: always()

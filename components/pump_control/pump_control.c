@@ -5,6 +5,7 @@
 #include "data_logging.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "pump_schedule.h"
 #include "sdkconfig.h"
 #include "state.h"
 #include <math.h>
@@ -61,15 +62,7 @@ void configure_pump_output() {
   gpio_set_level(CONFIG_PUMP_GPIO_OUTPUT_PIN, 1);
 }
 
-/**
- * @brief Get the current minute of the day.
- *
- * The configured local timezone is used. The number represents the minutes
- * since the start of the day.
- *
- * @return unsigned short minutes since start of the local day
- */
-unsigned short get_cur_min_of_day() {
+static struct tm get_current_local_time(void) {
   // set timezone
   setenv("TZ", CONFIG_LOCAL_TIME_ZONE, 1);
   tzset();
@@ -80,7 +73,7 @@ unsigned short get_cur_min_of_day() {
   struct tm timeinfo;
   localtime_r(&now, &timeinfo);
 
-  return timeinfo.tm_hour * 60 + timeinfo.tm_min;
+  return timeinfo;
 }
 
 /* Dimensions of the buffer that the task being created will use as its stack.
@@ -109,8 +102,8 @@ enum State {
 
 void pump_control_task(void *pvParameters) {
   // setup task
-  static signed short last_run;
-  last_run = get_cur_min_of_day();
+  const struct tm startup_time = get_current_local_time();
+  struct pump_schedule_state schedule_state = pump_schedule_init(&startup_time);
   static enum State state = WAITING;
   stop_pump();
   static time_t pumping_start_time;
@@ -138,41 +131,23 @@ void pump_control_task(void *pvParameters) {
     }
 
     case WAITING: {
-      const unsigned short curr_min = get_cur_min_of_day();
+      const struct tm local_time = get_current_local_time();
       const unsigned short nr_pump_cycles =
           configuration.pump_cycles.nr_pump_cycles;
       const unsigned short *times_minutes_per_day =
           configuration.pump_cycles.times_minutes_per_day;
-      if (curr_min < last_run) {
-        // Next day -> reset last run
-        last_run = -1;
-      }
-      // initialize with waiting for next day
-      int minutes_to_next_start = 24 * 60 - curr_min;
-      for (size_t i = 0; i < nr_pump_cycles; i++) {
-        // Check each possible config for starting
-        if (times_minutes_per_day[i] > last_run) {
-          // This config was not run yet
-          const int min_to_start = times_minutes_per_day[i] - curr_min;
-          if (minutes_to_next_start > min_to_start) {
-            minutes_to_next_start = min_to_start;
-          }
-          if (min_to_start <= 0) {
-            // current config never run and its time -> start pump
-            state = PUMPING;
-            last_run = times_minutes_per_day[i];
-            time(&pumping_start_time); // update start time
-            start_pump();
-            ESP_LOGI(TAG, "Start pump, curr_min=%i, i=%i, conf=%i", curr_min, i,
-                     times_minutes_per_day[i]);
-            break;
-          }
-        }
-      }
-      // Wait for next start
-      if (state == WAITING) {
-        minutes_to_next_start = floor(minutes_to_next_start * 0.9);
-        minutes_to_next_start = fmax(0, minutes_to_next_start);
+      const struct pump_schedule_result schedule = pump_schedule_evaluate(
+          &schedule_state, times_minutes_per_day, nr_pump_cycles, &local_time);
+      if (schedule.due_cycle_index >= 0) {
+        state = PUMPING;
+        time(&pumping_start_time);
+        start_pump();
+        ESP_LOGI(TAG, "Start pump, curr_min=%i, i=%i, conf=%i",
+                 local_time.tm_hour * 60 + local_time.tm_min,
+                 schedule.due_cycle_index, schedule_state.last_run_minute);
+      } else {
+        const int minutes_to_next_start =
+            floor(schedule.minutes_to_next_start * 0.9);
         ESP_LOGD(TAG, "Wait for next start for %i min", minutes_to_next_start);
         // Wait for minimum 10 second
         ulTaskNotifyTake(

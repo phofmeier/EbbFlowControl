@@ -3,6 +3,7 @@
 
 #include "cJSON.h"
 #include "esp_bit_defs.h"
+#include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/event_groups.h"
 #include "freertos/task.h"

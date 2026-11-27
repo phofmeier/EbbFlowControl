@@ -1,2 +1,2 @@
-idf_component_register(SRCS "pump_control.c" INCLUDE_DIRS
+idf_component_register(SRCS "pump_control.c" "pump_schedule.c" INCLUDE_DIRS
                        "include" REQUIRES esp_driver_gpio)

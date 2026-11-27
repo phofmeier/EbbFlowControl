@@ -1,4 +1,4 @@
-ARG DOCKER_TAG=v6.0.1
+ARG DOCKER_TAG=v6.1.1
 FROM espressif/idf:${DOCKER_TAG}
 
 ARG DEBIAN_FRONTEND=nointeractive
@@ -90,4 +90,4 @@ RUN if [ "${INSTALL_OPENCODE}" = "true" ]; then \
 
 ENTRYPOINT [ "/opt/esp/entrypoint.sh" ]
 
-CMD ["/bin/bash", "-c"]
+CMD ["/bin/bash"]

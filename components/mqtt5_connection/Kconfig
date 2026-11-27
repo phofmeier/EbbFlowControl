@@ -1,16 +1,4 @@
 menu "MQTT Application Configuration"
-    config MQTT_USERNAME
-        string "Username for MQTT."
-        default ""
-        help
-            Set the username to connect to the MQTT broker.
-
-    config MQTT_PASSWORD
-        string "Password for MQTT."
-        default ""
-        help
-            Set the password to connect to the MQTT broker.
-
     config MQTT_TIMEOUT_RECONNECT_MS
         int "Time to wait between reconnect attempts in ms."
         default 10000

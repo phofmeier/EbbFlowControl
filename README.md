@@ -1,254 +1,177 @@
-![GitHub release (latest by date)](https://img.shields.io/github/v/release/phofmeier/EbbFlowControl?label=Current%20Release)
-[![build](https://github.com/phofmeier/EbbFlowControl/actions/workflows/build.yml/badge.svg)](https://github.com/phofmeier/EbbFlowControl/actions/workflows/build.yml)
-[![pre-commit](https://github.com/phofmeier/EbbFlowControl/actions/workflows/pre-commit.yml/badge.svg)](https://github.com/phofmeier/EbbFlowControl/actions/workflows/pre-commit.yml)
-
 # Ebb Flow Control
 
-This repository holds the software for a controller for an automated ebb flow hydroponic grow system. The controller runs on an ESP32 and can be configured via MQTT. The MQTT connection is additionally used to send status information and data for monitoring to an overall system.
+[![GitHub release](https://img.shields.io/github/v/release/phofmeier/EbbFlowControl?label=Current%20Release)](https://github.com/phofmeier/EbbFlowControl/releases)
+[![Build](https://github.com/phofmeier/EbbFlowControl/actions/workflows/build.yml/badge.svg)](https://github.com/phofmeier/EbbFlowControl/actions/workflows/build.yml)
+[![Pre-commit](https://github.com/phofmeier/EbbFlowControl/actions/workflows/pre-commit.yml/badge.svg)](https://github.com/phofmeier/EbbFlowControl/actions/workflows/pre-commit.yml)
 
-## Quick Start
+Ebb Flow Control is ESP32 firmware for an ebb-and-flow hydroponics system. It schedules the nutrient pump and dimmable grow light and measures the distance to the nutrient solution. It publishes telemetry and accepts schedule updates over MQTT 5.
 
-Use the script `scripts/download_and_flash_release.sh` to download and flash the newest released software version to your ESP32 Board.
+## Quick start
+
+Connect an ESP32 with 4 MB flash over USB. Run the release helper with Bash, `curl`, `unzip`, and Python with `esptool` 5 installed. Substitute your board's serial port for `/dev/ttyUSB0`.
+
+```sh
+./scripts/download_and_flash_release.sh --port /dev/ttyUSB0
+```
+
+The helper flashes the **factory** firmware from the latest published GitHub release by default. Pass a release version as the final argument to select it explicitly. Versions with or without a leading `v` are accepted. The `--hard-reset` option erases all flash, including the saved configuration.
+
+To flash manually, download `FactoryBuildFiles.zip` from the release, extract it, and run this from the extracted `build_factory/` directory. [GitHub releases](https://github.com/phofmeier/EbbFlowControl/releases)
+
+```sh
+python -m esptool --chip esp32 --port /dev/ttyUSB0 write-flash @flash_project_args
+```
 
 ### First configuration
 
-Scan the QR Code to connect to the Wifi.
+1. Join the `EbbFlowControl-Setup` Wi-Fi network using the first QR code or the default password `ebbflowcontrol`.
+2. Open the second QR code or visit <http://192.168.4.1/> while connected to the setup network.
+3. Enter a board ID from `0` to `255`, the Wi-Fi credentials, and your MQTT 5 broker URI, for example `mqtt://broker.local:1883`. Enter MQTT credentials if your broker requires them. Give each controller sharing a broker a unique board ID.
+4. Submit the form. The controller saves the settings, joins the configured Wi-Fi network, and downloads and boots the main firmware. The network needs to reach the configured firmware URL and MQTT broker.
 
-![Wifi QR Code](EbbFlowControl-Setup_wifi_qr.png?raw=True)
+| Join the setup Wi-Fi | Open the setup page |
+| --- | --- |
+| ![Setup Wi-Fi QR code](EbbFlowControl-Setup_wifi_qr.png) | ![Setup page QR code](EbbFlowControl-Setup_connection_url_qr.png) |
 
-Scan the QR Code to show the Configuration Website.
+## Firmware and OTA updates
 
-![Config Website URL](EbbFlowControl-Setup_connection_url_qr.png?raw=True)
+- The factory app serves the setup page and installs the main app into an OTA slot. The release bundle `FactoryBuildFiles.zip` contains the factory flash files and setup QR codes.
+- The main app runs the controls and MQTT client. It checks for a newer image around local midnight, with a randomized delay of up to one hour. By default it fetches `EbbFlowControl.bin` from the latest GitHub release over HTTPS. Set `CONFIG_OTA_FIRMWARE_UPGRADE_URL` in [menuconfig](#build-configuration) to override the URL.
+- Updates alternate between two OTA slots. The main app attempts to mark a new OTA image valid after 25 hours of uptime once both Wi-Fi and MQTT have connected successfully. A restart before validation can trigger rollback.
 
-
-## Over the Air (OTA) updates
-
-There are two different apps built for this project.
-
-### Factory application
-
-The factory application does not hold the normal application. It only serves for a first initial configuration and downloading the latest main application. It starts a WiFi Access Point and hosts a webpage to configure the device for the first time. The WiFi and webpage can be joined by scanning the QR codes shown [here](#first-configuration). After submitting the correct configuration it downloads the latest version of the main application and starts it.
-
-### Main application
-
-The main application is always running. It serves all the implemented features. It can be updated over the air by always having two copies of the application. When a new version is released, it is downloaded automatically at around midnight and is written on an extra partition. Be aware that it never overrides the factory app. After a successful update, the new code needs to run for more than 24h to be considered valid. A restart during this timeframe would consider the update as invalid and the old app would be booted again.
-
-## Build and Flash
-
-If you do not need any special configuration you can just download and flash the prebuilt release version with the script located at `scripts/download_and_flash_release.sh`.
-
-If you need to change anything, the easiest way to build the software is to run the Docker devcontainer.
-Inside the container you can use the espressif idf build environment.
-
-### Factory vs Application build
-
-For building the factory or main application the profile files can be used. The following list shows the how to use them.
-
-- Build application: `idf.py @profiles/app build`
-- Flash application: `idf.py @profiles/app flash`
-- Build factory: `idf.py @profiles/factory build`
-- Flash factory: `idf.py @profiles/factory flash`
-
-For configuration use the idf configuration environment. See the paragraph about the [configuration](#configuration) for more details.
+For maintainer instructions on tagging and publishing firmware, see the [release guide](RELEASE.md).
 
 ## Hardware
 
-The controller runs on an ESP32 with additional hardware.
-
-### Electronic Hardware List
-
-- ESP32 Controller
-- Relay Board
-- Nutrition Pump
-- Grow Light with 0 V - 10 V Dimmer input
-- GP8211S I2C to 0V - 10 V DAC
-
-### Connections Overview
+- ESP32 with 4 MB flash
+- Active-low relay board and nutrient pump
+- HC-SR04 ultrasonic level sensor
+- GP8211S I²C DAC and a grow light with a 0–10 V dimmer input
 
 ```mermaid
-graph TD
-
-WIFI(WIFI)
-MQTT(MQTT)
-
-NutritionPump(Nutrition Pump)
-RelayBoard(Relay Board GPIO)
-GrowLight(Grow Light)
-GP8211S(Light Controller GP8211S)
-HCSR04(Level Sensor HC-SR04)
-EbbFlowControl(Ebb Flow Controller)
-
-MQTT <--> WIFI;
-WIFI <--> EbbFlowControl;
-EbbFlowControl --> RelayBoard
-RelayBoard --> NutritionPump
-EbbFlowControl --> GP8211S
-GP8211S --> GrowLight
-HCSR04 --> EbbFlowControl
+flowchart LR
+    Broker[MQTT broker] <-->|Wi-Fi| ESP32
+    ESP32 --> Relay[Relay board] --> Pump[Nutrient pump]
+    ESP32 -->|I2C| DAC[GP8211S DAC] -->|0–10 V| Light[Grow light]
+    ESP32 <-->|Trigger and echo| Sensor[HC-SR04]
 ```
 
-### Default Pin Configuration
-
-| Function | Configuration name | Default GPIO pin |
-|---|---|---|
+| Function | Build setting | Default GPIO |
+| --- | --- | --- |
 | HC-SR04 trigger | `CONFIG_HC_SR04_TRIGGER_PIN` | 5 |
 | HC-SR04 echo | `CONFIG_HC_SR04_ECHO_PIN` | 18 |
-| Pump output | `CONFIG_PUMP_GPIO_OUTPUT_PIN` | 4 |
-| GP8211S I2C SCL | `CONFIG_GP8211S_I2C_SCL_PIN` | 22 |
-| GP8211S I2C SDA | `CONFIG_GP8211S_I2C_SDA_PIN` | 21 |
+| Pump relay output | `CONFIG_PUMP_GPIO_OUTPUT_PIN` | 4 |
+| GP8211S I²C SCL | `CONFIG_GP8211S_I2C_SCL_PIN` | 22 |
+| GP8211S I²C SDA | `CONFIG_GP8211S_I2C_SDA_PIN` | 21 |
 
-## Configuration
+## Build and flash
 
-There are two different configurations. The build configuration which needs to be set before building the code for the controller and the runtime configuration which can be changed during runtime via MQTT messages.
+Open the repository in the default [ESP-IDF QEMU devcontainer](.devcontainer/devcontainer.json) for ESP-IDF 6.1.1. To share OpenCode settings and data, ensure `~/.config/opencode` and `~/.local/share/opencode` exist on the host, then use **Dev Containers: Switch Container** in VS Code to select **ESP-IDF QEMU with OpenCode mounts**.
 
-### Build Configuration
+Run these commands from the repository root.
 
-The build configuration is done via the espressif idf configuration tool.
-Run `idf.py menuconfig` to configure the build.
+| Task | Command |
+| --- | --- |
+| Build both images and generate setup QR codes | `./build_all.sh` |
+| Build the factory image | `idf.py @profiles/factory build` |
+| Build the main image | `idf.py @profiles/app build` |
+| Flash the factory image and open the serial monitor | `idf.py @profiles/factory -p /dev/ttyUSB0 flash monitor` |
+| Flash the main image directly for development | `idf.py @profiles/app -p /dev/ttyUSB0 flash monitor` |
 
-The most important configurations can be found in the main menu under `Application Configuration`; the less important ones are inside the `Component Configuration`.
+Direct serial flashing of the main image writes it to the factory partition. Flash the factory profile to restore the setup app. The OTA image is `build_app/EbbFlowControl.bin`.
 
-### Runtime configuration
+### Build configuration
 
-The current configuration is saved in persistent storage so that it is kept after a power cycle.
+Run `idf.py @profiles/app menuconfig` or `idf.py @profiles/factory menuconfig` to edit the selected profile. Each profile has its own generated `sdkconfig` and loads initial values from `sdkconfig.defaults` and `sdkconfig.private`. Keep real credentials out of committed configuration files.
 
-Always after connecting to an MQTT broker the current configuration is published via the `MQTT_CONFIG_SEND_TOPIC` (default: `ef/efc/static/config`)
+Under **Component config**, **Configuration Application Config** contains defaults for the board ID, Wi-Fi and MQTT credentials, and the maximum number of pump cycles. **Pump Application Config** contains the GPIO and `CONFIG_LOCAL_TIME_ZONE`, which defaults to Central European time with daylight saving. Pump and light schedules use local time. The Wi-Fi, MQTT, and OTA component menus provide the setup network, MQTT topics, and firmware URL settings.
 
-The controller can be configured during runtime via a MQTT message. The message needs to be sent to the `MQTT_CONFIG_RECEIVE_TOPIC` (default: `ef/efc/config/set`). The message needs to be formatted as JSON. After each attempt to change the configuration, the new configuration is published.
+## MQTT configuration
 
-If the configuration of a specific controller needs to be changed the config file needs to contain a `id` field with the board id of the controller.
+The main firmware subscribes to `ef/efc/config/set` (`CONFIG_MQTT_CONFIG_RECEIVE_TOPIC`). Send a JSON object with the settings to update. An `id` addresses a single board. Omitting `id` applies the update to all subscribed boards. Set the board ID and network credentials through the factory setup page or the build defaults.
 
-Only the specified fields are updated. If a key is not present in the configuration, the current configuration is kept.
+The controller saves schedule changes to NVS. It publishes its current configuration on broker connection and after each config message it handles, including messages for another board ID. Match the response by `id` on `ef/efc/static/config`.
 
-Example:
-Setting the Pumping time to 120 seconds.
+This example sets the pump to run for 120 seconds at 08:00, 13:00, and 20:30 on board `0`.
 
 ```json
 {
   "id": 0,
   "pump_cycles": {
-    "pump_time_s": 120
+    "pump_time_s": 120,
+    "nr_pump_cycles": 3,
+    "times_minutes_per_day": [480, 780, 1230]
   }
 }
 ```
 
-#### Configuration values
+### Pump schedule (`pump_cycles`)
 
-##### Board ID
+| Field | Value |
+| --- | --- |
+| `pump_time_s` | Pump run time in seconds (`0`–`65535`) |
+| `nr_pump_cycles` | Number of daily starts, from `0` to `CONFIG_MAX_NUMBER_PUMP_CYCLES_PER_DAY` (default `24`) |
+| `times_minutes_per_day` | Start times in ascending order, as local minutes after midnight (`0`–`1439`) |
 
-Key: `id`
+Send `nr_pump_cycles` and `times_minutes_per_day` together, with the count matching the array length. To clear the schedule, send `0` and `[]`. You can update `pump_time_s` on its own. At startup the pump skips cycles scheduled at or before the current minute.
 
-The board id as `uint_8` value. A number between 0 and 255. If no board id is present, all boards are updated; otherwise, only the specified board is updated.
+### Light schedule (`light`)
 
-##### Nutrition Pump Configuration
+| Field | Value |
+| --- | --- |
+| `nr_light_changes` | Number of daily changes (`0`–`10`) |
+| `times_min_per_day` | Change times in ascending order, as local minutes after midnight (`0`–`1439`) |
+| `intensity` | Target DAC values (`0`–`32767`) |
+| `rise_time_min` | Ramp duration in minutes (`0`–`255`). Use `0` for an immediate change. |
 
-Key: `pump_cycles`
+Send all four light fields together. Each array must have `nr_light_changes` entries. With one entry, the controller applies its intensity immediately and holds it. To turn the light off and clear the schedule, send `0` and three empty arrays.
 
-| Key                   | Typ                  | Description                                                                                                                                                                         |
-| --------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| pump_time_s           | unsigned short       | Seconds the nutrition pump is on                                                                                                                                                    |
-| nr_pump_cycles        | unsigned short       | The length of "times_minutes_per_day" list. Number needs to be between 0 and `MAX_NUMBER_PUMP_CYCLES_PER_DAY` (default: `24`)                                                        |
-| times_minutes_per_day | List[unsigned short] | The actual timepoints the pump needs to run during a day in minutes of the day in local time. e.g. `[8*60, 13*60, 20*60+30]` relates to running the pump at 08:00, 13:00 and 20:30. |
+## MQTT telemetry
 
-##### Grow Light Configuration
+All payloads are JSON and contain the board `id`. Timed messages also include `ts`, a local timestamp with microseconds and a UTC offset, for example `2026-03-15T12:34:56.123456+0100`. The status, configuration, and telemetry topics use retained messages. When multiple boards share a topic, a new subscriber receives the last retained message for that topic.
 
-Key: `light`
+| Default topic | Build setting | Payload fields |
+| --- | --- | --- |
+| `ef/efc/static/config` | `CONFIG_MQTT_CONFIG_SEND_TOPIC` | `id`, `pump_cycles`, `light`. See [MQTT configuration](#mqtt-configuration). |
+| `ef/efc/static/status` | `CONFIG_MQTT_STATUS_TOPIC` | `id`, `connection` (`connected` or `disconnected`), `version`, and `rssi_level` in dBm on connect. The broker publishes the disconnect message as the MQTT last will. |
+| `ef/efc/timed/pump` | `CONFIG_MQTT_PUMP_STATUS_TOPIC` | `id`, `ts`, `status` (`start` or `stop`) |
+| `ef/efc/timed/light` | `CONFIG_MQTT_LIGHT_STATUS_TOPIC` | `id`, `ts`, `intensity` (commanded DAC value) |
+| `ef/efc/timed/level` | `CONFIG_MQTT_LEVEL_STATUS_TOPIC` | `id`, `ts`, `distance_mm` (distance from the sensor to the surface) |
+| `ef/efc/timed/heap` | Fixed | `id`, `ts`, `free_heap_size`, `min_free_heap_size`, `store_total_bytes`, `store_used_bytes`, with sizes in bytes |
 
-| Key                | Typ                        | Description                                                      |
-|--------------------|----------------------------|------------------------------------------------------------------|
-| nr_light_changes   | uint8_t                    | Number of light changes per day (length of the lists below)                                  |
-| times_min_per_day  | List[uint16_t] | Timepoints for light changes in minutes of the day (local time)  |
-| intensity          | List[uint16_t] | Intensity values for each light change (0-0x7FFF)                 |
-| rise_time_min      | List[uint8_t]  | Rise time in minutes for each light change                       |
+## Tests
 
-## Data Output
+### Native pump schedule tests
 
-The controller sends current data via MQTT to monitor the functionality. To use the data you need to subscribe to the specific channels.
+Use CMake 3.24 or later and a C11 compiler. The first configure downloads Unity 2.6.1. To use an existing Unity 2.6.1 checkout, add `-DFETCHCONTENT_SOURCE_DIR_UNITY=/path/to/unity` to the configure command.
 
-### Current Configuration
-
-Channel: `MQTT_CONFIG_SEND_TOPIC` (default: `ef/efc/static/config`)
-
-Data-Format: json
-
-See the paragraph about the [Configuration Values](#configuration-values) for more details.
-
-### Status
-
-Channel: `MQTT_STATUS_TOPIC` (default: `ef/efc/static/status`)
-
-Data-Format: json
-
-Data:
-| Key | Typ | Description |
-|---|---|---|
-| id | uint_8 | Id of the specific board Integer between 0 and 255 |
-| connection | string | Current connection status to the MQTT Broker. "connected" or "disconnected" |
-| rssi_level | int | Connection strength of the Wifi connection. -100 if an error occurs. |
-| version | string | Version string of the current running version. |
-
-Example:
-
-```json
-{
-  "id": 0,
-  "connection": "connected"
-}
+```sh
+cmake -S tests/host -B build_host_tests
+cmake --build build_host_tests --config Debug
+ctest --test-dir build_host_tests --build-config Debug --output-on-failure
 ```
 
-### Pump
+### ESP-IDF component tests
 
-Channel: `MQTT_PUMP_STATUS_TOPIC` (default: `ef/efc/timed/pump`)
+Build the separate test app from the repository root in the ESP-IDF environment. It exercises NVS configuration persistence and FreeRTOS pump-state notifications without a network, pump, or sensors.
 
-Data-Format: json
-
-Data:
-| Key | Typ | Description |
-|---|---|---|
-| id | uint_8 | Id of the specific board Integer between 0 and 255 |
-| ts | string | Current timestamp in ISO 8601 format including microseconds |
-| status | string | "start" when starting to pump and "stop" when stopping  |
-
-### Light
-
-Channel: `MQTT_LIGHT_STATUS_TOPIC` (default: `ef/efc/timed/light`)
-
-Data-Format: json
-
-Data:
-| Key       | Typ      | Description                        |
-|-----------|----------|------------------------------------|
-| id        | uint_8   | Id of the specific board           |
-| ts        | string   | Current timestamp in ISO 8601      |
-| intensity | uint16_t | Light intensity value (0-0x7FFF)    |
-
-Example:
-```json
-{
-  "id": 0,
-  "ts": "2026-03-15T12:34:56.123456+0100",
-  "intensity": 32768
-}
+```sh
+idf.py -C tests/device -B "$PWD/build_device_tests" build
 ```
 
-### Level
+For an unattended run, keep the ESP-IDF environment active so `esptool.py` is on your `PATH`, and add Espressif's `qemu-system-xtensa` to your `PATH`. CI uses the pytest command below after building both firmware profiles and the test app.
 
-Channel: `MQTT_LEVEL_STATUS_TOPIC` (default: `"ef/efc/timed/level"`)
-
-Data-Format: json
-
-Data:
-| Key       | Typ      | Description                        |
-|-----------|----------|------------------------------------|
-| id        | uint_8   | Id of the specific board           |
-| ts        | string   | Current timestamp in ISO 8601      |
-| distance_mm | uint16_t | distance measured by the level sensor    |
-
-Example:
-```json
-{
-  "id": 0,
-  "ts": "2026-03-15T12:34:56.123456+0100",
-  "distance_mm": 132
-}
+```sh
+python -m venv build_device_tests/pytest-env
+build_device_tests/pytest-env/bin/python -m pip install -r tests/device/requirements.txt
+build_device_tests/pytest-env/bin/python -m pytest -s tests/device/test_controller.py \
+  --embedded-services idf,qemu --app-path tests/device --build-dir "$PWD/build_device_tests"
 ```
+
+To run on hardware, use a spare ESP32 with 4 MB flash. The test app replaces the board's partition table and factory app. Flash it with the command below, then enter `*` at the Unity prompt to run all cases.
+
+```sh
+idf.py -C tests/device -B "$PWD/build_device_tests" -p /dev/ttyUSB0 flash monitor
+```
+
+To flash and run the same suite through pytest, substitute `--embedded-services esp,idf --port /dev/ttyUSB0` for `--embedded-services idf,qemu`.

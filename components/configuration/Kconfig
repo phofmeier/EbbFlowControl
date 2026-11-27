@@ -1,4 +1,30 @@
 menu "Configuration Application Config"
+    config DEVICE_ID
+        int "Device ID (0-255)."
+        default 0
+        help
+            Set the ID of this controller. Use a different ID for each device.
+
+    config WIFI_SSID
+        string "Wi-Fi SSID"
+        default "wifi_ssid"
+
+    config WIFI_PASSWORD
+        string "Wi-Fi password"
+        default "wifi_password"
+
+    config MQTT_BROKER_URI
+        string "MQTT broker URI"
+        default "mqtt.uri.example"
+
+    config MQTT_USERNAME
+        string "MQTT username"
+        default ""
+
+    config MQTT_PASSWORD
+        string "MQTT password"
+        default ""
+
     config MAX_NUMBER_PUMP_CYCLES_PER_DAY
         int "Maximum number of pump cycles per day."
         default 24

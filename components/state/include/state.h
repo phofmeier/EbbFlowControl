@@ -1,8 +1,8 @@
 #ifndef COMPONENTS_STATE_INCLUDE_STATE
 #define COMPONENTS_STATE_INCLUDE_STATE
 
+#include "esp_err.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/event_groups.h"
 #include "freertos/task.h"
 
 struct pumping_state_t {

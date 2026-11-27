@@ -2,40 +2,106 @@ name: Create Release
 
 on:
   push:
-    # Sequence of patterns matched against refs/tags
     tags:
-      - "v*" # Push events to matching v*, i.e. v1.0, v20.15.10
+      - "v*"
+
+concurrency:
+  group: ebbflowcontrol-release
+  queue: max
 
 jobs:
+  validate_release:
+    name: Validate tagged commit
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      revision: ${{ steps.verify.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require successful CI on the default branch
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          revision=$(git rev-parse HEAD)
+          if ! git merge-base --is-ancestor "$revision" "refs/remotes/origin/$DEFAULT_BRANCH"; then
+            echo "Tagged commit $revision is outside $DEFAULT_BRANCH."
+            exit 1
+          fi
+
+          for workflow in build.yml pre-commit.yml; do
+            successful_runs=$(gh api --method GET \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs" \
+              -f branch="$DEFAULT_BRANCH" -f event=push -f head_sha="$revision" \
+              -f status=success -F per_page=1 --jq '.total_count')
+            if ! [[ "$successful_runs" =~ ^[1-9][0-9]*$ ]]; then
+              echo "No successful $workflow push run on $DEFAULT_BRANCH for $revision. Rerun this release after CI passes."
+              exit 1
+            fi
+          done
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
   create_release:
     name: Create Release
+    needs: validate_release
     runs-on: ubuntu-latest
     permissions:
       contents: write
       packages: read
+    outputs:
+      version: ${{ steps.changelog_reader.outputs.version }}
+      release_date: ${{ steps.changelog_reader.outputs.date }}
+      release_status: ${{ steps.changelog_reader.outputs.status }}
     steps:
-      - name: Get version from tag
-        id: tag_name
-        run: |
-          echo "current_version=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
-        shell: bash
       - name: Checkout code
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify release checkout
+        env:
+          VALIDATED_SHA: ${{ needs.validate_release.outputs.revision }}
+        run: test "$(git rev-parse HEAD)" = "$VALIDATED_SHA"
+      - name: Prepare changelog from the tagged commit
+        id: changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          release_date="$(date -u +%F)"
+          prepared_path="$RUNNER_TEMP/release-changelog.md"
+          previous_stable="$(gh release list --exclude-drafts --exclude-pre-releases \
+            --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          python3 scripts/release_changelog.py prepare "$version" "$release_date" \
+            CHANGELOG.md "$prepared_path" --previous-stable "$previous_stable"
+          printf 'version=%s\npath=%s\n' "$version" "$prepared_path" >> "$GITHUB_OUTPUT"
+      - name: Read release notes
+        id: changelog_reader
+        uses: mindsers/changelog-reader-action@v2
+        with:
+          # Firmware changelog entries are flat lists with [Patch] and [Minor] labels.
+          validation_level: warn
+          version: ${{ steps.changelog.outputs.version }}
+          path: ${{ steps.changelog.outputs.path }}
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Ensure OpenCode directories exist
-        run: |
-          mkdir -p ~/.config/opencode ~/.local/share/opencode
       - name: Build and run Dev Container task
         uses: devcontainers/ci@v0.3
         with:
           # Change this to point to your image name
           imageName: ghcr.io/${{ github.repository_owner }}/ebbflowcontrol-devcontainer
           cacheFrom: ghcr.io/${{ github.repository_owner }}/ebbflowcontrol-devcontainer
+          push: never
           # Change this to be your CI task/script
           runCmd: |
             ./build_all.sh
@@ -58,21 +124,15 @@ jobs:
             test -f "$f" || { echo "Missing required file: $f"; exit 1; }
           done
           echo "Zipping ${#bins[@]} firmware files plus extras"
-          zip FactoryBuildFiles.zip "${bins[@]}" "${extras[@]}"
-      - name: Get Changelog Entry
-        id: changelog_reader
-        uses: mindsers/changelog-reader-action@v2
-        with:
-          validation_level: warn
-          version: ${{ steps.tag_name.outputs.current_version }}
-          path: ./CHANGELOG.md
+          zip -MM FactoryBuildFiles.zip "${bins[@]}" "${extras[@]}"
       - name: Create Release
         id: create_release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
+          target_commitish: ${{ needs.validate_release.outputs.revision }}
           name: Release ${{ steps.changelog_reader.outputs.version }}
-          body: ${{ steps.changelog_reader.outputs.changes }}
+          body_path: ${{ steps.changelog_reader.outputs.changes_file }}
           prerelease: ${{ steps.changelog_reader.outputs.status == 'prereleased' }}
           draft: ${{ steps.changelog_reader.outputs.status == 'unreleased' }}
           token: ${{ secrets.GITHUB_TOKEN }}
@@ -80,3 +140,41 @@ jobs:
           files: |
             ./build_app/EbbFlowControl.bin
             FactoryBuildFiles.zip
+
+  update_changelog:
+    name: Open changelog pull request
+    needs: [validate_release, create_release]
+    if: needs.create_release.outputs.release_status == 'released'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      TAGGED_SHA: ${{ needs.validate_release.outputs.revision }}
+      VERSION: ${{ needs.create_release.outputs.version }}
+      RELEASE_DATE: ${{ needs.create_release.outputs.release_date }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Move the published entries into release history
+        shell: bash
+        run: |
+          tagged_path="$RUNNER_TEMP/tagged-changelog.md"
+          git show "$TAGGED_SHA:CHANGELOG.md" > "$tagged_path"
+          python3 scripts/release_changelog.py rollover "$VERSION" "$RELEASE_DATE" \
+            "$tagged_path" CHANGELOG.md
+      - name: Open or update the changelog pull request
+        uses: peter-evans/create-pull-request@v8
+        with:
+          base: ${{ github.event.repository.default_branch }}
+          branch: update/changelog-${{ github.ref_name }}
+          add-paths: CHANGELOG.md
+          delete-branch: true
+          commit-message: "chore: record release ${{ env.VERSION }} in changelog"
+          title: Record release ${{ env.VERSION }} in changelog
+          body: |
+            Moves the notes published for `${{ github.ref_name }}` into release history.
+            Entries added after the release tag stay under `[UNRELEASED]`.
