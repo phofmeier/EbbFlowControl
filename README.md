@@ -8,7 +8,7 @@ Ebb Flow Control is ESP32 firmware for an ebb-and-flow hydroponics system. It sc
 
 ## Quick start
 
-Connect an ESP32 with 4 MB flash over USB. Run the release helper with Bash, `curl`, `unzip`, and Python with `esptool` 5 installed. Substitute your board's serial port for `/dev/ttyUSB0`.
+Connect an ESP32 with 4 MB flash over USB. On the host, run the release helper with Bash, `curl`, `unzip`, and Python with `esptool` 5 installed. Substitute your board's serial port for `/dev/ttyUSB0`.
 
 ```sh
 ./scripts/download_and_flash_release.sh --port /dev/ttyUSB0
@@ -68,17 +68,27 @@ flowchart LR
 
 Open the repository in the default [ESP-IDF QEMU devcontainer](.devcontainer/devcontainer.json) for ESP-IDF 6.1.1. To share OpenCode settings and data, ensure `~/.config/opencode` and `~/.local/share/opencode` exist on the host, then use **Dev Containers: Switch Container** in VS Code to select **ESP-IDF QEMU with OpenCode mounts**.
 
-Run these commands from the repository root.
+Run these build commands from the repository root inside the devcontainer.
 
 | Task | Command |
 | --- | --- |
 | Build both images and generate setup QR codes | `./build_all.sh` |
 | Build the factory image | `idf.py @profiles/factory build` |
 | Build the main image | `idf.py @profiles/app build` |
-| Flash the factory image and open the serial monitor | `idf.py @profiles/factory -p /dev/ttyUSB0 flash monitor` |
-| Flash the main image directly for development | `idf.py @profiles/app -p /dev/ttyUSB0 flash monitor` |
 
-Direct serial flashing of the main image writes it to the factory partition. Flash the factory profile to restore the setup app. The OTA image is `build_app/EbbFlowControl.bin`.
+### Flash over USB from the host
+
+The default devcontainer leaves the serial device on the host. Connect the board and open a host terminal at the same repository checkout. Use a Python environment with `esptool` 5 and `pyserial` installed. Run `python -m serial.tools.list_ports` to find the port and use it in both commands below. Typical ports are `/dev/ttyUSB0` on Linux and `/dev/cu.usbserial-*` on macOS.
+
+To flash the factory build and open its serial monitor, run these commands on the host.
+
+```sh
+cd build_factory
+python -m esptool --chip esp32 --port /dev/ttyUSB0 write-flash @flash_project_args
+python -m serial.tools.miniterm /dev/ttyUSB0 115200
+```
+
+For the main build, use `build_app/` as the working directory. Direct serial flashing of the main image writes it to the factory partition. Flash the factory image to restore the setup app. The OTA image is `build_app/EbbFlowControl.bin`.
 
 ### Build configuration
 
@@ -168,10 +178,6 @@ build_device_tests/pytest-env/bin/python -m pytest -s tests/device/test_controll
   --embedded-services idf,qemu --app-path tests/device --build-dir "$PWD/build_device_tests"
 ```
 
-To run on hardware, use a spare ESP32 with 4 MB flash. The test app replaces the board's partition table and factory app. Flash it with the command below, then enter `*` at the Unity prompt to run all cases.
+To run on hardware, use a spare ESP32 with 4 MB flash. The test app replaces the board's partition table and factory app. Follow the [host flashing steps](#flash-over-usb-from-the-host) from `build_device_tests/`, then enter `*` at the Unity prompt to run all cases.
 
-```sh
-idf.py -C tests/device -B "$PWD/build_device_tests" -p /dev/ttyUSB0 flash monitor
-```
-
-To flash and run the same suite through pytest, substitute `--embedded-services esp,idf --port /dev/ttyUSB0` for `--embedded-services idf,qemu`.
+To flash and run the same suite through pytest, install `tests/device/requirements.txt` in a host Python environment and run the pytest command from the repository root on the host. Substitute `--embedded-services esp,idf --port /dev/ttyUSB0` for `--embedded-services idf,qemu` and use your board's serial port.
