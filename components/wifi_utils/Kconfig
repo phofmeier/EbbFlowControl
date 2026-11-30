@@ -18,10 +18,13 @@ menu "Wifi Application Config"
             Server Address of the SNTP server pool to synchronize the system time.
 
     config WIFI_SNTP_INIT_WAIT_TIME_MS
-        int "Time to wait for the initial SNTP server response in ms."
+        int "Startup clock synchronization budget in ms."
+        range 0 2147483647
         default 60000
         help
-            Set the time to wait for the initial SNTP server response. (Default 1 min)
+            The main app shares this budget between Wi-Fi connection and SNTP.
+            The factory app uses it to wait for SNTP after connecting to Wi-Fi.
+            The default is 60000 ms.
 
     config WIFI_SOFT_AP_SSID
         string "SSID for the WiFi SoftAP mode."

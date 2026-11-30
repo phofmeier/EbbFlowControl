@@ -63,8 +63,8 @@ void wifi_init_softap(void) {
   inet_ntoa_r(ip_info.ip.addr, ip_addr, 16);
   ESP_LOGI(TAG, "Set up softAP with IP: %s", ip_addr);
 
-  ESP_LOGI(TAG, "wifi_init_softap finished. SSID:'%s' password:'%s'",
-           CONFIG_WIFI_SOFT_AP_SSID, CONFIG_WIFI_SOFT_AP_PASSWORD);
+  ESP_LOGI(TAG, "Setup access point started on SSID %s",
+           CONFIG_WIFI_SOFT_AP_SSID);
 }
 
 void dhcp_set_captiveportal_url(void) {

@@ -25,9 +25,9 @@ void pump_data_store_restore_stack();
 /**
  * @brief Push a new pump data item onto the store.
  *
- * @param pump_on true if the pump is on, false otherwise
+ * @param item transition and its collection time
  */
-void pump_data_store_push(bool pump_on);
+void pump_data_store_push(const struct pump_data_item_t *item);
 
 /**
  * @brief Pop a pump data item from the store and save it on a stash.

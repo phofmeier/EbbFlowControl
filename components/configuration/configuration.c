@@ -50,6 +50,16 @@ struct configuration_t configuration = {
               .rise_time_min = {60, 60}},
 };
 
+static portMUX_TYPE schedule_lock = portMUX_INITIALIZER_UNLOCKED;
+
+struct schedule_configuration_t get_schedule_configuration(void) {
+  portENTER_CRITICAL(&schedule_lock);
+  const struct schedule_configuration_t schedules = {
+      .pump_cycles = configuration.pump_cycles, .light = configuration.light};
+  portEXIT_CRITICAL(&schedule_lock);
+  return schedules;
+}
+
 // Array containing all task handles which need to be notified
 static TaskHandle_t tasks_to_notify[CONFIG_MAX_NUMBER_TASK_TO_NOTIFY];
 // Number of task handles in the array.
@@ -129,6 +139,8 @@ void load_configuration() {
 }
 
 void save_configuration() {
+  const struct schedule_configuration_t schedules =
+      get_schedule_configuration();
   ESP_LOGI(TAG, "Save Configuration");
   nvs_handle_t my_handle;
   ESP_ERROR_CHECK(
@@ -138,17 +150,17 @@ void save_configuration() {
       nvs_set_u8(my_handle, CONFIG_ID_NAME, configuration.id));
 
   // Pump cycles
-  ESP_ERROR_CHECK_WITHOUT_ABORT(
-      nvs_set_u16(my_handle, CONFIG_PUMP_CYCLES_PUMP_TIME_S_NAME,
-                  configuration.pump_cycles.pump_time_s));
+  ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u16(my_handle,
+                                            CONFIG_PUMP_CYCLES_PUMP_TIME_S_NAME,
+                                            schedules.pump_cycles.pump_time_s));
   ESP_ERROR_CHECK_WITHOUT_ABORT(
       nvs_set_u16(my_handle, CONFIG_PUMP_CYCLES_NR_PUMP_CYCLES_NAME,
-                  configuration.pump_cycles.nr_pump_cycles));
+                  schedules.pump_cycles.nr_pump_cycles));
 
-  size_t size = sizeof(configuration.pump_cycles.times_minutes_per_day);
+  size_t size = sizeof(schedules.pump_cycles.times_minutes_per_day);
   ESP_ERROR_CHECK_WITHOUT_ABORT(
       nvs_set_blob(my_handle, CONFIG_PUMP_CYCLES_TIMES_MINUTES_PER_DAY_NAME,
-                   configuration.pump_cycles.times_minutes_per_day, size));
+                   schedules.pump_cycles.times_minutes_per_day, size));
 
   // Network configuration
   ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_str(my_handle, CONFIG_WIFI_SSID_NAME,
@@ -168,144 +180,185 @@ void save_configuration() {
                                            configuration.network.valid_bits));
 
   // Light configuration
-  ESP_ERROR_CHECK_WITHOUT_ABORT(
-      nvs_set_u8(my_handle, CONFIG_LIGHT_NR_LIGHT_CHANGES_NAME,
-                 configuration.light.nr_light_changes));
+  ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_u8(my_handle,
+                                           CONFIG_LIGHT_NR_LIGHT_CHANGES_NAME,
+                                           schedules.light.nr_light_changes));
   size_t light_times_min_per_day_length =
-      sizeof(configuration.light.times_min_per_day);
+      sizeof(schedules.light.times_min_per_day);
   ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_blob(
       my_handle, CONFIG_LIGHT_TIMES_MIN_PER_DAY_NAME,
-      configuration.light.times_min_per_day, light_times_min_per_day_length));
-  size_t light_intensity_length = sizeof(configuration.light.intensity);
+      schedules.light.times_min_per_day, light_times_min_per_day_length));
+  size_t light_intensity_length = sizeof(schedules.light.intensity);
   ESP_ERROR_CHECK_WITHOUT_ABORT(
       nvs_set_blob(my_handle, CONFIG_LIGHT_INTENSITY_NAME,
-                   configuration.light.intensity, light_intensity_length));
-  size_t light_rise_time_min_length = sizeof(configuration.light.rise_time_min);
-  ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_set_blob(
-      my_handle, CONFIG_LIGHT_RISE_TIME_MIN_NAME,
-      configuration.light.rise_time_min, light_rise_time_min_length));
+                   schedules.light.intensity, light_intensity_length));
+  size_t light_rise_time_min_length = sizeof(schedules.light.rise_time_min);
+  ESP_ERROR_CHECK_WITHOUT_ABORT(
+      nvs_set_blob(my_handle, CONFIG_LIGHT_RISE_TIME_MIN_NAME,
+                   schedules.light.rise_time_min, light_rise_time_min_length));
 
   ESP_ERROR_CHECK_WITHOUT_ABORT(nvs_commit(my_handle));
   nvs_close(my_handle);
 }
 
-void set_config_from_json(const char *json, const size_t json_length) {
-  cJSON *root = cJSON_ParseWithLength(json, json_length);
-  if (root == NULL) {
-    ESP_LOGI(TAG, "Can not parse config json");
-    return;
+static bool is_uint_in_range(const cJSON *item, int max) {
+  return cJSON_IsNumber(item) && item->valueint >= 0 && item->valueint <= max &&
+         item->valuedouble == item->valueint;
+}
+
+static bool read_schedule_minutes(const cJSON *times, int count,
+                                  unsigned short *minutes) {
+  if (!cJSON_IsArray(times) || cJSON_GetArraySize(times) != count) {
+    return false;
+  }
+  for (int i = 0; i < count; i++) {
+    const cJSON *time = cJSON_GetArrayItem(times, i);
+    if (!is_uint_in_range(time, 1439) ||
+        (i > 0 && time->valueint <= minutes[i - 1])) {
+      return false;
+    }
+    minutes[i] = time->valueint;
+  }
+  return true;
+}
+
+static bool read_pump_schedule(const cJSON *object,
+                               struct pump_cycle_configuration_t *pump) {
+  if (!cJSON_IsObject(object)) {
+    return false;
   }
 
-  const cJSON *id = cJSON_GetObjectItem(root, "id");
-  if (id != NULL && id->valueint != configuration.id) {
-    ESP_LOGI(TAG, "Configuration for different board id %u arrived.",
-             id->valueint);
+  const cJSON *duration = cJSON_GetObjectItem(object, "pump_time_s");
+  if (duration) {
+    if (!is_uint_in_range(duration, UINT16_MAX)) {
+      return false;
+    }
+    pump->pump_time_s = duration->valueint;
+  }
+
+  const cJSON *count = cJSON_GetObjectItem(object, "nr_pump_cycles");
+  const cJSON *times = cJSON_GetObjectItem(object, "times_minutes_per_day");
+  if (count || times) {
+    if (!is_uint_in_range(count, CONFIG_MAX_NUMBER_PUMP_CYCLES_PER_DAY) ||
+        !read_schedule_minutes(times, count->valueint,
+                               pump->times_minutes_per_day)) {
+      return false;
+    }
+    pump->nr_pump_cycles = count->valueint;
+  }
+  return true;
+}
+
+static bool read_light_schedule(const cJSON *object,
+                                struct light_configuration_t *light) {
+  if (!cJSON_IsObject(object)) {
+    return false;
+  }
+
+  const cJSON *count = cJSON_GetObjectItem(object, "nr_light_changes");
+  const cJSON *times = cJSON_GetObjectItem(object, "times_min_per_day");
+  const cJSON *intensities = cJSON_GetObjectItem(object, "intensity");
+  const cJSON *rise_times = cJSON_GetObjectItem(object, "rise_time_min");
+  if (!is_uint_in_range(count, LIGHT_CHANGES_MAX_NUMBER) ||
+      !read_schedule_minutes(times, count->valueint,
+                             light->times_min_per_day) ||
+      !cJSON_IsArray(intensities) ||
+      cJSON_GetArraySize(intensities) != count->valueint ||
+      !cJSON_IsArray(rise_times) ||
+      cJSON_GetArraySize(rise_times) != count->valueint) {
+    return false;
+  }
+
+  for (int i = 0; i < count->valueint; i++) {
+    const cJSON *intensity = cJSON_GetArrayItem(intensities, i);
+    const cJSON *rise_time = cJSON_GetArrayItem(rise_times, i);
+    if (!is_uint_in_range(intensity, 32767) ||
+        !is_uint_in_range(rise_time, UINT8_MAX)) {
+      return false;
+    }
+    light->intensity[i] = intensity->valueint;
+    light->rise_time_min[i] = rise_time->valueint;
+  }
+  light->nr_light_changes = count->valueint;
+  return true;
+}
+
+void set_config_from_json(const char *json, size_t json_length) {
+  cJSON *root = cJSON_ParseWithLength(json, json_length);
+  if (!cJSON_IsObject(root)) {
+    ESP_LOGW(TAG, "Invalid configuration JSON");
     cJSON_Delete(root);
     return;
   }
 
-  const cJSON *pump_cycles = cJSON_GetObjectItem(root, "pump_cycles");
-  if (pump_cycles != NULL) {
-    // Pump cycles key in json
-    const cJSON *pump_time_s = cJSON_GetObjectItem(pump_cycles, "pump_time_s");
-    if (pump_time_s != NULL) {
-      configuration.pump_cycles.pump_time_s = pump_time_s->valueint;
-    }
-
-    const cJSON *nr_pump_cycles =
-        cJSON_GetObjectItem(pump_cycles, "nr_pump_cycles");
-    const cJSON *times_minutes_per_day =
-        cJSON_GetObjectItem(pump_cycles, "times_minutes_per_day");
-
-    if (nr_pump_cycles != NULL && times_minutes_per_day != NULL) {
-      const int size_array = cJSON_GetArraySize(times_minutes_per_day);
-      if (size_array == nr_pump_cycles->valueint &&
-          size_array <= CONFIG_MAX_NUMBER_PUMP_CYCLES_PER_DAY) {
-        configuration.pump_cycles.nr_pump_cycles = nr_pump_cycles->valueint;
-
-        for (size_t i = 0; i < size_array; i++) {
-          configuration.pump_cycles.times_minutes_per_day[i] =
-              cJSON_GetArrayItem(times_minutes_per_day, i)->valueint;
-        }
-      }
-    }
-    ESP_LOGI(TAG, "New Pump Configuration set");
+  const cJSON *id = cJSON_GetObjectItem(root, "id");
+  if (id &&
+      (!is_uint_in_range(id, UINT8_MAX) || id->valueint != configuration.id)) {
+    cJSON_Delete(root);
+    return;
   }
 
+  const cJSON *pump = cJSON_GetObjectItem(root, "pump_cycles");
   const cJSON *light = cJSON_GetObjectItem(root, "light");
-  if (light != NULL) {
-    const cJSON *nr_light_changes =
-        cJSON_GetObjectItem(light, "nr_light_changes");
-    const cJSON *times_min_per_day =
-        cJSON_GetObjectItem(light, "times_min_per_day");
-    const cJSON *intensity = cJSON_GetObjectItem(light, "intensity");
-    const cJSON *rise_time_min = cJSON_GetObjectItem(light, "rise_time_min");
-
-    if (nr_light_changes != NULL && times_min_per_day != NULL &&
-        intensity != NULL && rise_time_min != NULL) {
-      const int size_times_min_per_day = cJSON_GetArraySize(times_min_per_day);
-      const int size_intensity = cJSON_GetArraySize(intensity);
-      const int size_rise_time_min = cJSON_GetArraySize(rise_time_min);
-
-      if (size_times_min_per_day == nr_light_changes->valueint &&
-          size_intensity == nr_light_changes->valueint &&
-          size_rise_time_min == nr_light_changes->valueint &&
-          size_times_min_per_day <= LIGHT_CHANGES_MAX_NUMBER) {
-        configuration.light.nr_light_changes = nr_light_changes->valueint;
-
-        for (size_t i = 0; i < size_times_min_per_day; i++) {
-          configuration.light.times_min_per_day[i] =
-              cJSON_GetArrayItem(times_min_per_day, i)->valueint;
-          configuration.light.intensity[i] =
-              cJSON_GetArrayItem(intensity, i)->valueint;
-          configuration.light.rise_time_min[i] =
-              cJSON_GetArrayItem(rise_time_min, i)->valueint;
-        }
-      }
-    }
-    ESP_LOGI(TAG, "New Light Configuration set");
+  if (!pump && !light) {
+    cJSON_Delete(root);
+    return;
   }
 
+  struct schedule_configuration_t candidate = get_schedule_configuration();
+  const bool valid =
+      (!pump || read_pump_schedule(pump, &candidate.pump_cycles)) &&
+      (!light || read_light_schedule(light, &candidate.light));
   cJSON_Delete(root);
+  if (!valid) {
+    ESP_LOGW(TAG, "Invalid schedule configuration");
+    return;
+  }
+
+  portENTER_CRITICAL(&schedule_lock);
+  configuration.pump_cycles = candidate.pump_cycles;
+  configuration.light = candidate.light;
+  portEXIT_CRITICAL(&schedule_lock);
   save_configuration();
   handle_new_configuration_callbacks();
 }
 
 cJSON *get_config_as_json() {
+  const struct schedule_configuration_t schedules =
+      get_schedule_configuration();
   cJSON *root = cJSON_CreateObject();
   cJSON_AddNumberToObject(root, "id", configuration.id);
 
   cJSON *pump_cycles = cJSON_AddObjectToObject(root, "pump_cycles");
   cJSON_AddNumberToObject(pump_cycles, "pump_time_s",
-                          configuration.pump_cycles.pump_time_s);
+                          schedules.pump_cycles.pump_time_s);
   cJSON_AddNumberToObject(pump_cycles, "nr_pump_cycles",
-                          configuration.pump_cycles.nr_pump_cycles);
+                          schedules.pump_cycles.nr_pump_cycles);
 
   cJSON *times_minutes_per_day_json_arr =
       cJSON_AddArrayToObject(pump_cycles, "times_minutes_per_day");
-  for (size_t i = 0; i < configuration.pump_cycles.nr_pump_cycles; i++) {
+  for (size_t i = 0; i < schedules.pump_cycles.nr_pump_cycles; i++) {
     cJSON_AddItemToArray(
         times_minutes_per_day_json_arr,
-        cJSON_CreateNumber(configuration.pump_cycles.times_minutes_per_day[i]));
+        cJSON_CreateNumber(schedules.pump_cycles.times_minutes_per_day[i]));
   }
 
   cJSON *light = cJSON_AddObjectToObject(root, "light");
   cJSON_AddNumberToObject(light, "nr_light_changes",
-                          configuration.light.nr_light_changes);
+                          schedules.light.nr_light_changes);
   cJSON *times_min_per_day_json_arr =
       cJSON_AddArrayToObject(light, "times_min_per_day");
   cJSON *intensity_json_arr = cJSON_AddArrayToObject(light, "intensity");
   cJSON *rise_time_min_json_arr =
       cJSON_AddArrayToObject(light, "rise_time_min");
-  for (size_t i = 0; i < configuration.light.nr_light_changes; i++) {
+  for (size_t i = 0; i < schedules.light.nr_light_changes; i++) {
     cJSON_AddItemToArray(
         times_min_per_day_json_arr,
-        cJSON_CreateNumber(configuration.light.times_min_per_day[i]));
+        cJSON_CreateNumber(schedules.light.times_min_per_day[i]));
     cJSON_AddItemToArray(intensity_json_arr,
-                         cJSON_CreateNumber(configuration.light.intensity[i]));
-    cJSON_AddItemToArray(
-        rise_time_min_json_arr,
-        cJSON_CreateNumber(configuration.light.rise_time_min[i]));
+                         cJSON_CreateNumber(schedules.light.intensity[i]));
+    cJSON_AddItemToArray(rise_time_min_json_arr,
+                         cJSON_CreateNumber(schedules.light.rise_time_min[i]));
   }
 
   return root;

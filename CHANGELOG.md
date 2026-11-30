@@ -4,6 +4,11 @@ Record notable changes under `[UNRELEASED]`. Prefix entries with the release imp
 
 ## [UNRELEASED]
 
+- [Patch] Keep pump shutoff independent of telemetry and wall-clock changes. Share one startup deadline between Wi-Fi and SNTP before starting the controls with synchronized or provisional time.
+- [Patch] Preserve pump starts across clock corrections so irrigation resumes after the clock is corrected without repeating recorded cycles.
+- [Patch] Retry MQTT startup and restart failures without interrupting local control. Start MQTT if optional user properties are unavailable and publish connection status if signal strength is unavailable.
+- [Patch] Close the factory setup server before joining Wi-Fi and remove saved passwords from the setup page and runtime logs.
+- [Patch] Validate MQTT schedule updates and apply them as a single configuration change.
 - [Patch] Generate firmware release notes from the tagged changelog and open a changelog pull request after stable releases.
 - [Patch] Bound the level sensor echo wait to prevent watchdog resets when the sensor is disconnected.
 - [Patch] Applied different fixes and small hardening improvements across the firmware (connectivity, updates, configuration, and related tooling).

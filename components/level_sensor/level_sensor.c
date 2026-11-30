@@ -98,7 +98,8 @@ static int64_t calculate_measurement_frequency_us() {
       ESP_LOGD(TAG, "Pump stopped, switching to backflow state");
     } else if (current_sensor_state == BACKFLOW &&
                (esp_timer_get_time() - pump_stop_time) >
-                   (2LL * configuration.pump_cycles.pump_time_s * 1000000LL)) {
+                   (2LL * get_schedule_configuration().pump_cycles.pump_time_s *
+                    1000000LL)) {
       // Assume backflow is finished after 2 pump cycles
       current_sensor_state = RESTING;
       ESP_LOGD(TAG, "Assuming backflow finished, switching to resting state");

@@ -5,6 +5,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#define WIFI_CONNECTION_TIMEOUT_MS 60000
+
 /**
  * @brief Initialize the wifi and connect to the defined network.
  *
@@ -28,12 +30,11 @@ esp_err_t wifi_utils_get_connection_strength(int *rssi_level);
 void wifi_utils_connect();
 
 /**
- * @brief Connect to the wifi network blocking until the connection is
- * established.
+ * @brief Connect to Wi-Fi and wait up to timeout ticks for an IP address.
  *
- * @return ESP_OK: wifi connected - ESP_FAIL: connection failed
+ * @return ESP_OK on connection, ESP_FAIL on failure, or ESP_ERR_TIMEOUT.
  */
-esp_err_t wifi_utils_connect_wifi_blocking();
+esp_err_t wifi_utils_connect_wifi_blocking(TickType_t timeout);
 
 /**
  * @brief Task to check WiFi connection and retry if it fails.

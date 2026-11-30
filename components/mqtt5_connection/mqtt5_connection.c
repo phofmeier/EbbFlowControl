@@ -10,6 +10,7 @@
 #include "freertos/task.h"
 #include "wifi_utils_sta.h"
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,7 +33,9 @@ static EventGroupHandle_t s_mqtt5_event_group_;
 /** client handle of the connection  */
 static esp_mqtt_client_handle_t client_;
 
-static bool mqtt5_connected = false;
+static atomic_bool mqtt5_connected = false;
+
+bool mqtt5_is_connected(void) { return atomic_load(&mqtt5_connected); }
 
 static bool mqtt_is_config_receive_topic(const esp_mqtt_event_handle_t event) {
   if (!event || !event->topic || event->topic_len <= 0) {
@@ -50,16 +53,18 @@ static bool mqtt_is_config_receive_topic(const esp_mqtt_event_handle_t event) {
  * @param client mqtt5 client
  */
 void send_status_connected(esp_mqtt_client_handle_t client) {
-  // build message
-  int rssi_level = -100;
-  ESP_ERROR_CHECK(wifi_utils_get_connection_strength(&rssi_level));
+  int rssi_level;
+  char rssi_field[32] = "";
+  if (wifi_utils_get_connection_strength(&rssi_level) == ESP_OK) {
+    snprintf(rssi_field, sizeof(rssi_field), "\"rssi_level\": %i, ",
+             rssi_level);
+  }
 
   char connected_message[280];
-  const int n =
-      snprintf(connected_message, sizeof(connected_message),
-               "{\"id\": %3u, \"connection\": \"connected\", \"rssi_level\": "
-               "%i, \"version\": \"%s\"}",
-               configuration.id, rssi_level, VERSION_STRING);
+  const int n = snprintf(
+      connected_message, sizeof(connected_message),
+      "{\"id\": %3u, \"connection\": \"connected\", %s\"version\": \"%s\"}",
+      configuration.id, rssi_field, VERSION_STRING);
   if (n < 0) {
     ESP_LOGE(TAG, "status connected snprintf failed");
     return;
@@ -165,7 +170,7 @@ static void mqtt5_event_handler(void *handler_args, esp_event_base_t base,
 
   switch ((esp_mqtt_event_id_t)event_id) {
   case MQTT_EVENT_CONNECTED:
-    mqtt5_connected = true;
+    atomic_store(&mqtt5_connected, true);
     disconnect_counter_ = 0;
     ESP_LOGI(TAG, "MQTT_EVENT_CONNECTED");
     print_user_property(event->property->user_property);
@@ -177,7 +182,7 @@ static void mqtt5_event_handler(void *handler_args, esp_event_base_t base,
     save_configuration();
     break;
   case MQTT_EVENT_DISCONNECTED:
-    mqtt5_connected = false;
+    atomic_store(&mqtt5_connected, false);
     if (CONFIG_MQTT_MAX_RECONNECT_ATTEMPTS > 0 &&
         disconnect_counter_ > CONFIG_MQTT_MAX_RECONNECT_ATTEMPTS) {
       xEventGroupSetBits(s_mqtt5_event_group_, MQTT5_CONNECTION_FAILED_BIT);
@@ -253,7 +258,7 @@ static void mqtt5_event_handler(void *handler_args, esp_event_base_t base,
 }
 
 int mqtt5_sent_message(const char *topic, const char *data) {
-  if (!mqtt5_connected) {
+  if (!mqtt5_is_connected()) {
     return -1;
   }
 
@@ -277,11 +282,15 @@ int mqtt5_sent_message(const char *topic, const char *data) {
   return msg_id;
 }
 
-void mqtt5_conn_init() {
-  data_logging_init();
+static void clear_connect_user_properties(
+    esp_mqtt5_connection_property_config_t *property) {
+  esp_mqtt5_client_delete_user_property(property->user_property);
+  esp_mqtt5_client_delete_user_property(property->will_user_property);
+  property->user_property = NULL;
+  property->will_user_property = NULL;
+}
 
-  s_mqtt5_event_group_ = xEventGroupCreate();
-
+static esp_err_t initialize_mqtt_client(void) {
   esp_mqtt5_connection_property_config_t connect_property = {
       .session_expiry_interval = 10,
       .maximum_packet_size = 1024,
@@ -319,45 +328,89 @@ void mqtt5_conn_init() {
       .session.last_will.retain = true,
   };
 
-  client_ = esp_mqtt_client_init(&mqtt5_cfg);
+  esp_mqtt_client_handle_t client = esp_mqtt_client_init(&mqtt5_cfg);
+  if (!client) {
+    return ESP_FAIL;
+  }
 
-  /* Set connection properties and user properties */
-  esp_mqtt5_client_set_user_property(&connect_property.user_property,
-                                     user_property_arr, USE_PROPERTY_ARR_SIZE);
-  esp_mqtt5_client_set_user_property(&connect_property.will_user_property,
-                                     user_property_arr, USE_PROPERTY_ARR_SIZE);
-  esp_mqtt5_client_set_connect_property(client_, &connect_property);
+  const bool has_metadata =
+      esp_mqtt5_client_set_user_property(&connect_property.user_property,
+                                         user_property_arr,
+                                         USE_PROPERTY_ARR_SIZE) == ESP_OK &&
+      esp_mqtt5_client_set_user_property(&connect_property.will_user_property,
+                                         user_property_arr,
+                                         USE_PROPERTY_ARR_SIZE) == ESP_OK;
+  if (!has_metadata) {
+    ESP_LOGW(TAG, "Could not build optional MQTT user properties");
+    clear_connect_user_properties(&connect_property);
+  }
 
-  // Need to delete user property
-  esp_mqtt5_client_delete_user_property(connect_property.user_property);
-  esp_mqtt5_client_delete_user_property(connect_property.will_user_property);
+  esp_err_t result =
+      esp_mqtt5_client_set_connect_property(client, &connect_property);
+  clear_connect_user_properties(&connect_property);
+  if (has_metadata && result == ESP_ERR_NO_MEM) {
+    // ESP-MQTT discards the client configuration when copying properties fails.
+    ESP_LOGW(TAG, "Retrying MQTT configuration without user properties");
+    esp_mqtt_client_destroy(client);
+    client = esp_mqtt_client_init(&mqtt5_cfg);
+    if (!client) {
+      return ESP_FAIL;
+    }
+    result = esp_mqtt5_client_set_connect_property(client, &connect_property);
+  }
 
-  // Register event handler
-  esp_mqtt_client_register_event(client_, ESP_EVENT_ANY_ID, mqtt5_event_handler,
-                                 NULL);
-  ESP_ERROR_CHECK(esp_mqtt_client_start(client_));
+  if (result == ESP_OK) {
+    result = esp_mqtt_client_register_event(client, ESP_EVENT_ANY_ID,
+                                            mqtt5_event_handler, NULL);
+  }
+  if (result != ESP_OK) {
+    esp_mqtt_client_destroy(client);
+    return result;
+  }
+  client_ = client;
+  return ESP_OK;
+}
+
+static esp_err_t start_mqtt_client(void) {
+  if (!client_) {
+    const esp_err_t result = initialize_mqtt_client();
+    if (result != ESP_OK) {
+      return result;
+    }
+  }
+  disconnect_counter_ = 0;
+  xEventGroupClearBits(s_mqtt5_event_group_, MQTT5_CONNECTION_FAILED_BIT);
+  return esp_mqtt_client_start(client_);
 }
 
 void mqtt5_check_connection_task(void *pvParameters) {
+  static StaticEventGroup_t event_group_buffer;
+  s_mqtt5_event_group_ = xEventGroupCreateStatic(&event_group_buffer);
+  const TickType_t retry_delay =
+      pdMS_TO_TICKS(CONFIG_MQTT_WAIT_TIME_BETWEEN_RETRY_MS);
+
   for (;;) {
     ESP_LOGD(TAG, "Stack high water mark %d",
              uxTaskGetStackHighWaterMark(NULL));
-    EventBits_t bits =
-        xEventGroupWaitBits(s_mqtt5_event_group_, MQTT5_CONNECTION_FAILED_BIT,
-                            pdFALSE, pdFALSE, portMAX_DELAY);
-    if (bits & MQTT5_CONNECTION_FAILED_BIT) {
+    const esp_err_t result = start_mqtt_client();
+    if (result == ESP_OK) {
+      xEventGroupWaitBits(s_mqtt5_event_group_, MQTT5_CONNECTION_FAILED_BIT,
+                          pdFALSE, pdFALSE, portMAX_DELAY);
       ESP_LOGI(TAG, "MQTT connection failed. Wait before retrying.");
-      ESP_ERROR_CHECK(esp_mqtt_client_stop(client_));
-      vTaskDelay(pdMS_TO_TICKS(CONFIG_MQTT_WAIT_TIME_BETWEEN_RETRY_MS));
-      disconnect_counter_ = 0;
-      xEventGroupClearBits(s_mqtt5_event_group_, MQTT5_CONNECTION_FAILED_BIT);
-      ESP_ERROR_CHECK(esp_mqtt_client_start(client_));
+      ESP_ERROR_CHECK_WITHOUT_ABORT(esp_mqtt_client_stop(client_));
+      if (atomic_exchange(&mqtt5_connected, false)) {
+        set_disconnected();
+      }
+    } else {
+      ESP_LOGW(TAG, "Could not start MQTT client (%s). Will retry.",
+               esp_err_to_name(result));
     }
+    vTaskDelay(retry_delay > 0 ? retry_delay : 1);
   }
 }
 
 /* Stack Size for the connection check task*/
-#define STACK_SIZE 1400
+#define STACK_SIZE 4096
 
 /* Structure that will hold the TCB of the task being created. */
 static StaticTask_t xTaskBuffer;
@@ -367,7 +420,7 @@ static StaticTask_t xTaskBuffer;
    the RTOS port. */
 static StackType_t xStack[STACK_SIZE];
 
-TaskHandle_t mqtt5_create_connection_checker_task() {
+TaskHandle_t mqtt5_create_connection_checker_task(void) {
   // Static task without dynamic memory allocation
   TaskHandle_t task_handle = xTaskCreateStatic(
       mqtt5_check_connection_task, "MQTT5ConnectionChecker", /* Task Name */

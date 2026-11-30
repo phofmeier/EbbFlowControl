@@ -29,19 +29,20 @@ void app_main(void) {
   // Start SoftAP and serve configuration page
   wifi_init_softap();
   dhcp_set_captiveportal_url();
-  serve_config_page(xTaskGetCurrentTaskHandle());
+  ESP_ERROR_CHECK(serve_config_page(xTaskGetCurrentTaskHandle()));
 
+  bool submitted = false;
   if (configuration.network.valid_bits ==
       (NETWORK_WIFI_VALID_BIT | NETWORK_MQTT_VALID_BIT)) {
     // if config valid wait for one minute and check if somebody connected to
     // the ap
     const TickType_t wait_time = pdMS_TO_TICKS(60 * 1000);
-    ulTaskNotifyTake(pdTRUE, wait_time);
+    submitted = ulTaskNotifyTake(pdTRUE, wait_time) > 0;
   }
 
-  if (configuration.network.valid_bits !=
-          (NETWORK_WIFI_VALID_BIT | NETWORK_MQTT_VALID_BIT) ||
-      get_wifi_softap_connections() > 0) {
+  if (!submitted && (configuration.network.valid_bits !=
+                         (NETWORK_WIFI_VALID_BIT | NETWORK_MQTT_VALID_BIT) ||
+                     get_wifi_softap_connections() > 0)) {
     // wait indefinitely for configuration
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
   }
@@ -51,16 +52,19 @@ void app_main(void) {
   vTaskDelay(pdMS_TO_TICKS(10 * 1e3));
 
   // if configured destroy soft ap and start sta
+  ESP_ERROR_CHECK(stop_config_page());
   destroy_softap();
 
   wifi_utils_init();
-  esp_err_t wifi_error = wifi_utils_connect_wifi_blocking();
+  esp_err_t wifi_error = wifi_utils_connect_wifi_blocking(
+      pdMS_TO_TICKS(WIFI_CONNECTION_TIMEOUT_MS));
   if (wifi_error != ESP_OK) {
     configuration.network.valid_bits &= ~NETWORK_WIFI_VALID_BIT;
     ESP_LOGE(TAG, "Could not connect to WiFi. Restarting...");
     esp_restart();
   }
-  wifi_utils_init_sntp();
+  wifi_utils_init_clock((uint64_t)CONFIG_WIFI_SNTP_INIT_WAIT_TIME_MS *
+                        configTICK_RATE_HZ / 1000);
 
   // run ota updater task
   initialize_ota_updater();

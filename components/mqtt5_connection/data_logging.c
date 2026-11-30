@@ -21,9 +21,25 @@
 #include <unistd.h>
 
 /** @brief Timeout waiting for sending data via mqtt */
-#define TIMEOUT_SENT_DATA 1 * 60 * 1000 / portTICK_PERIOD_MS // 1 minute
+#define TIMEOUT_SENT_DATA pdMS_TO_TICKS(60000)
 /** @brief Timeout waiting after disconnected or if nothing to do. */
-#define TIMEOUT_DISCONNECTED 2 * 60 * 60 * 1000 / portTICK_PERIOD_MS // 2 hours
+#define TIMEOUT_DISCONNECTED pdMS_TO_TICKS(7200000)
+
+enum data_logging_event_type {
+  DATA_LOGGING_EVENT_NEW_DATA,
+  DATA_LOGGING_EVENT_CONNECTED,
+  DATA_LOGGING_EVENT_DISCONNECTED,
+  DATA_LOGGING_EVENT_DATA_PUBLISHED,
+  DATA_LOGGING_EVENT_PUMP_TRANSITION,
+};
+
+struct data_logging_event_t {
+  enum data_logging_event_type type;
+  union {
+    int id;
+    struct pump_data_item_t pump;
+  };
+};
 
 static const char *TAG = "data_logging";
 
@@ -95,27 +111,22 @@ static enum data_store_type current_data_store_ = UNKNOWN;
 // }
 
 void set_connected() {
-  ESP_LOGD(TAG, "Setting connected state");
   xQueueSendToBack(
       event_queue_handle_,
-      &(struct data_logging_event_t){.type = DATA_LOGGING_EVENT_CONNECTED},
-      portMAX_DELAY);
+      &(struct data_logging_event_t){.type = DATA_LOGGING_EVENT_CONNECTED}, 0);
 }
 
 void set_disconnected() {
-  ESP_LOGD(TAG, "Setting disconnected state");
   xQueueSendToBack(
       event_queue_handle_,
       &(struct data_logging_event_t){.type = DATA_LOGGING_EVENT_DISCONNECTED},
-      portMAX_DELAY);
+      0);
 }
 
 void set_data_published(unsigned int id) {
-  ESP_LOGD(TAG, "Setting data published state");
-  xQueueSendToBack(event_queue_handle_,
-                   (&(struct data_logging_event_t){
-                       .type = DATA_LOGGING_EVENT_DATA_PUBLISHED, .id = id}),
-                   portMAX_DELAY);
+  const struct data_logging_event_t event = {
+      .type = DATA_LOGGING_EVENT_DATA_PUBLISHED, .id = id};
+  xQueueSendToBack(event_queue_handle_, &event, 0);
 }
 
 bool schedule_next_memory_data_send() {
@@ -213,6 +224,9 @@ bool schedule_next_light_data_send() {
  * retrieves the next data file path and sends the data to the MQTT broker.
  */
 void schedule_next_data_send() {
+  if (!mqtt5_is_connected()) {
+    return;
+  }
   if (current_data_id_ >= 0) {
     ESP_LOGD(TAG, "Data already being sent, skipping new data");
     return;
@@ -286,62 +300,50 @@ void remove_queued_file_from_storage() {
  * @param arg
  * @return * void
  */
+static void log_heap_size(void);
+
 void data_logging_task(void *arg) {
-  static TickType_t timeout = TIMEOUT_SENT_DATA;
-  static struct data_logging_event_t event;
-  static BaseType_t queue_receive_result;
+  TickType_t sent_at = 0;
   while (1) {
-    ESP_LOGD(TAG, "Stack high water mark %d",
-             uxTaskGetStackHighWaterMark(NULL));
-    // Wait for new data to be added
-
-    queue_receive_result = xQueueReceive(event_queue_handle_, &event, timeout);
-
-    if (queue_receive_result == pdTRUE) { // Event received
-      switch (event.type) {
-      case DATA_LOGGING_EVENT_NEW_DATA:
-        ESP_LOGD(TAG, "New data event received");
-        schedule_next_data_send();
-        timeout = TIMEOUT_SENT_DATA;
-        continue;
-      case DATA_LOGGING_EVENT_CONNECTED:
-        ESP_LOGD(TAG, "Connected event received");
-        schedule_next_data_send();
-        timeout = TIMEOUT_SENT_DATA;
-        continue;
-      case DATA_LOGGING_EVENT_DISCONNECTED:
-        ESP_LOGD(TAG, "Disconnected event received");
+    TickType_t timeout = TIMEOUT_DISCONNECTED;
+    if (current_data_id_ >= 0) {
+      const TickType_t elapsed = xTaskGetTickCount() - sent_at;
+      if (elapsed >= TIMEOUT_SENT_DATA) {
         restore_scheduled_data();
-        timeout = TIMEOUT_DISCONNECTED;
-        continue;
-      case DATA_LOGGING_EVENT_DATA_PUBLISHED:
-        ESP_LOGD(TAG, "Data published event received");
-        if (event.id != current_data_id_) {
-          ESP_LOGD(TAG, "Invalid data ID received");
-          timeout = TIMEOUT_SENT_DATA;
-          continue; // Skip processing if ID is invalid
-        }
-        remove_queued_file_from_storage();
-        schedule_next_data_send();
-        timeout = TIMEOUT_SENT_DATA;
-        continue;
-      default:
-        ESP_LOGE(TAG, "Unknown event type: %d", event.type);
-        timeout = TIMEOUT_SENT_DATA;
-        continue;
+      } else {
+        timeout = TIMEOUT_SENT_DATA - elapsed;
       }
-    } else {
-      ESP_LOGI(TAG, "Event queue timeout");
-      // Somehow we run into a timeout during sending data. This should not
-      // happen. Just reset and try again.
+    }
+    if (current_data_id_ < 0) {
+      schedule_next_data_send();
       if (current_data_id_ >= 0) {
-        restore_scheduled_data();
-        schedule_next_data_send();
+        sent_at = xTaskGetTickCount();
         timeout = TIMEOUT_SENT_DATA;
-        continue;
       }
-      timeout = TIMEOUT_DISCONNECTED;
+    }
+
+    struct data_logging_event_t event;
+    if (xQueueReceive(event_queue_handle_, &event, timeout) != pdTRUE) {
       continue;
+    }
+    switch (event.type) {
+    case DATA_LOGGING_EVENT_PUMP_TRANSITION:
+      pump_data_store_push(&event.pump);
+      log_heap_size();
+      break;
+    case DATA_LOGGING_EVENT_NEW_DATA:
+      log_heap_size();
+      break;
+    case DATA_LOGGING_EVENT_CONNECTED:
+      break;
+    case DATA_LOGGING_EVENT_DISCONNECTED:
+      restore_scheduled_data();
+      break;
+    case DATA_LOGGING_EVENT_DATA_PUBLISHED:
+      if (event.id == current_data_id_) {
+        remove_queued_file_from_storage();
+      }
+      break;
     }
   }
 }
@@ -351,9 +353,9 @@ static size_t last_used_bytes = 0;
 static uint32_t last_free_heap = 0;
 static uint32_t last_min_free_heap = 0;
 
-void log_heap_size() {
-  size_t out_total_bytes;
-  size_t out_used_bytes;
+static void log_heap_size(void) {
+  size_t out_total_bytes = 0;
+  size_t out_used_bytes = 0;
   esp_spiffs_info("storage", &out_total_bytes, &out_used_bytes);
   uint32_t free_heap = esp_get_free_heap_size();
   uint32_t min_free_heap = esp_get_minimum_free_heap_size();
@@ -365,10 +367,6 @@ void log_heap_size() {
     memory_data_store_push(free_heap, min_free_heap, out_total_bytes,
                            out_used_bytes);
 
-    xQueueSendToBack(
-        event_queue_handle_,
-        &(struct data_logging_event_t){.type = DATA_LOGGING_EVENT_NEW_DATA},
-        portMAX_DELAY);
     last_free_heap = free_heap;
     last_min_free_heap = min_free_heap;
     last_used_bytes = out_used_bytes;
@@ -391,12 +389,11 @@ void data_logging_init() {
 }
 
 void add_pump_data_item(bool pump_on) {
-  pump_data_store_push(pump_on);
-  xQueueSendToBack(
-      event_queue_handle_,
-      &(struct data_logging_event_t){.type = DATA_LOGGING_EVENT_NEW_DATA},
-      portMAX_DELAY);
-  log_heap_size();
+  const struct data_logging_event_t event = {
+      .type = DATA_LOGGING_EVENT_PUMP_TRANSITION,
+      .pump = {.timestamp = time(NULL), .pump_on = pump_on},
+  };
+  xQueueSendToBack(event_queue_handle_, &event, 0);
 }
 
 void add_light_data_item(uint16_t intensity) {
@@ -405,7 +402,6 @@ void add_light_data_item(uint16_t intensity) {
       event_queue_handle_,
       &(struct data_logging_event_t){.type = DATA_LOGGING_EVENT_NEW_DATA},
       portMAX_DELAY);
-  log_heap_size();
 }
 
 void add_level_data_item(uint16_t distance_mm) {
@@ -414,7 +410,6 @@ void add_level_data_item(uint16_t distance_mm) {
       event_queue_handle_,
       &(struct data_logging_event_t){.type = DATA_LOGGING_EVENT_NEW_DATA},
       portMAX_DELAY);
-  log_heap_size();
 }
 
 /**

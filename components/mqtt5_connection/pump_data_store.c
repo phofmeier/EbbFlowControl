@@ -49,12 +49,8 @@ void pump_data_store_restore_stack() {
   generic_data_store_restore_stack(&pump_data_store);
 }
 
-void pump_data_store_push(bool pump_on) {
-  time_t current_time;
-  time(&current_time);
-  struct pump_data_item_t item = {.timestamp = current_time,
-                                  .pump_on = pump_on};
-  generic_data_store_push(&pump_data_store, &item);
+void pump_data_store_push(const struct pump_data_item_t *item) {
+  generic_data_store_push(&pump_data_store, item);
 }
 
 bool pump_data_store_pop_and_stash(struct pump_data_item_t *item) {

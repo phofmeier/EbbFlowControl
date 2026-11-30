@@ -49,6 +49,14 @@ struct light_configuration_t {
   uint8_t rise_time_min[LIGHT_CHANGES_MAX_NUMBER];
 };
 
+struct schedule_configuration_t {
+  struct pump_cycle_configuration_t pump_cycles;
+  struct light_configuration_t light;
+};
+
+/* Return a consistent copy for use by control tasks. */
+struct schedule_configuration_t get_schedule_configuration(void);
+
 /**
  * @brief Define the global configuration of the application.
  *

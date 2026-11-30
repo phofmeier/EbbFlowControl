@@ -27,7 +27,7 @@ python -m esptool --chip esp32 --port /dev/ttyUSB0 write-flash @flash_project_ar
 1. Join the `EbbFlowControl-Setup` Wi-Fi network using the first QR code or the default password `ebbflowcontrol`.
 2. Open the second QR code or visit <http://192.168.4.1/> while connected to the setup network.
 3. Enter a board ID from `0` to `255`, the Wi-Fi credentials, and your MQTT 5 broker URI, for example `mqtt://broker.local:1883`. Enter MQTT credentials if your broker requires them. Give each controller sharing a broker a unique board ID.
-4. Submit the form. The controller saves the settings, joins the configured Wi-Fi network, and downloads and boots the main firmware. The network needs to reach the configured firmware URL and MQTT broker.
+4. Submit the form. Re-enter any required passwords each time you submit. The controller saves the settings, closes the setup page, joins the configured Wi-Fi network, and downloads and boots the main firmware. The network needs to reach the configured firmware URL and MQTT broker.
 
 | Join the setup Wi-Fi | Open the setup page |
 | --- | --- |
@@ -38,6 +38,8 @@ python -m esptool --chip esp32 --port /dev/ttyUSB0 write-flash @flash_project_ar
 - The factory app serves the setup page and installs the main app into an OTA slot. The release bundle `FactoryBuildFiles.zip` contains the factory flash files and setup QR codes.
 - The main app runs the controls and MQTT client. It checks for a newer image around local midnight, with a randomized delay of up to one hour. By default it fetches `EbbFlowControl.bin` from the latest GitHub release over HTTPS. Set `CONFIG_OTA_FIRMWARE_UPGRADE_URL` in [menuconfig](#build-configuration) to override the URL.
 - Updates alternate between two OTA slots. The main app attempts to mark a new OTA image valid after 25 hours of uptime once both Wi-Fi and MQTT have connected successfully. A restart before validation can trigger rollback.
+
+At startup the main app gives Wi-Fi and SNTP a shared 60-second budget by default (`CONFIG_WIFI_SNTP_INIT_WAIT_TIME_MS`). Pump and light schedules start with synchronized local time if available. If Wi-Fi fails or time synchronization runs out of time, the schedules start on a provisional clock set 10 minutes before the first daily pump cycle, or at midnight for an empty pump schedule. Networking continues in the background. Each successful time sync wakes the pump task to reevaluate its schedule, and the first sync after provisional startup also wakes the light task.
 
 For maintainer instructions on tagging and publishing firmware, see the [release guide](RELEASE.md).
 
@@ -100,7 +102,9 @@ Under **Component config**, **Configuration Application Config** contains defaul
 
 The main firmware subscribes to `ef/efc/config/set` (`CONFIG_MQTT_CONFIG_RECEIVE_TOPIC`). Send a JSON object with the settings to update. An `id` addresses a single board. Omitting `id` applies the update to all subscribed boards. Set the board ID and network credentials through the factory setup page or the build defaults.
 
-The controller saves schedule changes to NVS. It publishes its current configuration on broker connection and after each config message it handles, including messages for another board ID. Match the response by `id` on `ef/efc/static/config`.
+If the MQTT client fails to start, local schedules continue and the controller retries MQTT after `CONFIG_MQTT_WAIT_TIME_BETWEEN_RETRY_MS`.
+
+The controller saves valid schedule changes to NVS. If either schedule in a message is invalid, the controller keeps both schedules as they were. It publishes its current configuration on broker connection and after each config message it handles, including messages for another board ID. Match the response by `id` on `ef/efc/static/config`.
 
 This example sets the pump to run for 120 seconds at 08:00, 13:00, and 20:30 on board `0`.
 
@@ -121,16 +125,16 @@ This example sets the pump to run for 120 seconds at 08:00, 13:00, and 20:30 on 
 | --- | --- |
 | `pump_time_s` | Pump run time in seconds (`0`–`65535`) |
 | `nr_pump_cycles` | Number of daily starts, from `0` to `CONFIG_MAX_NUMBER_PUMP_CYCLES_PER_DAY` (default `24`) |
-| `times_minutes_per_day` | Start times in ascending order, as local minutes after midnight (`0`–`1439`) |
+| `times_minutes_per_day` | Start times in strictly increasing order, as local minutes after midnight (`0`–`1439`) |
 
-Send `nr_pump_cycles` and `times_minutes_per_day` together, with the count matching the array length. To clear the schedule, send `0` and `[]`. You can update `pump_time_s` on its own. At startup the pump skips cycles scheduled at or before the current minute.
+Send `nr_pump_cycles` and `times_minutes_per_day` together, with the count matching the array length. To clear the schedule, send `0` and `[]`. You can update `pump_time_s` on its own. At startup and after a clock correction, the pump skips cycles scheduled at or before the current minute. During each boot, the controller keeps pump starts for four local dates in memory to avoid repeating those cycles.
 
 ### Light schedule (`light`)
 
 | Field | Value |
 | --- | --- |
 | `nr_light_changes` | Number of daily changes (`0`–`10`) |
-| `times_min_per_day` | Change times in ascending order, as local minutes after midnight (`0`–`1439`) |
+| `times_min_per_day` | Change times in strictly increasing order, as local minutes after midnight (`0`–`1439`) |
 | `intensity` | Target DAC values (`0`–`32767`) |
 | `rise_time_min` | Ramp duration in minutes (`0`–`255`). Use `0` for an immediate change. |
 
@@ -143,7 +147,7 @@ All payloads are JSON and contain the board `id`. Timed messages also include `t
 | Default topic | Build setting | Payload fields |
 | --- | --- | --- |
 | `ef/efc/static/config` | `CONFIG_MQTT_CONFIG_SEND_TOPIC` | `id`, `pump_cycles`, `light`. See [MQTT configuration](#mqtt-configuration). |
-| `ef/efc/static/status` | `CONFIG_MQTT_STATUS_TOPIC` | `id`, `connection` (`connected` or `disconnected`), `version`, and `rssi_level` in dBm on connect. The broker publishes the disconnect message as the MQTT last will. |
+| `ef/efc/static/status` | `CONFIG_MQTT_STATUS_TOPIC` | `id`, `connection` (`connected` or `disconnected`), `version`, and `rssi_level` in dBm when a reading is available on connect. The broker publishes the disconnect message as the MQTT last will. |
 | `ef/efc/timed/pump` | `CONFIG_MQTT_PUMP_STATUS_TOPIC` | `id`, `ts`, `status` (`start` or `stop`) |
 | `ef/efc/timed/light` | `CONFIG_MQTT_LIGHT_STATUS_TOPIC` | `id`, `ts`, `intensity` (commanded DAC value) |
 | `ef/efc/timed/level` | `CONFIG_MQTT_LEVEL_STATUS_TOPIC` | `id`, `ts`, `distance_mm` (distance from the sensor to the surface) |

@@ -77,6 +77,7 @@ void light_control_task(void *pvParameters) {
   set_light_intensity(0, 1); // Start with light off
   int needs_reconfiguration = 1;
   uint8_t currently_used_index = 0;
+  struct light_configuration_t schedule;
 
   while (1) {
 #if defined(TESTING_LIGHT_CONTROL)
@@ -90,10 +91,11 @@ void light_control_task(void *pvParameters) {
 
     if (needs_reconfiguration) {
       needs_reconfiguration = 0;
+      schedule = get_schedule_configuration().light;
       currently_used_index = 0;
       // Initialize light based on last run configuration
-      for (size_t i = 0; i < configuration.light.nr_light_changes; i++) {
-        if (configuration.light.times_min_per_day[i] <= current_min) {
+      for (size_t i = 0; i < schedule.nr_light_changes; i++) {
+        if (schedule.times_min_per_day[i] <= current_min) {
           currently_used_index = i;
         }
       }
@@ -101,10 +103,10 @@ void light_control_task(void *pvParameters) {
                currently_used_index);
     }
 
-    if (configuration.light.nr_light_changes < 2) {
+    if (schedule.nr_light_changes < 2) {
       // Trivial configuration. Set and wait for reconfiguration.
-      if (configuration.light.nr_light_changes == 1) {
-        set_light_intensity(configuration.light.intensity[0], 1);
+      if (schedule.nr_light_changes == 1) {
+        set_light_intensity(schedule.intensity[0], 1);
       } else {
         set_light_intensity(0, 1);
       }
@@ -117,33 +119,30 @@ void light_control_task(void *pvParameters) {
              "Current_min: %u, currently_used_index: %u, change_time: %u, "
              "rise_time: %u",
              current_min, currently_used_index,
-             configuration.light.times_min_per_day[currently_used_index],
-             configuration.light.rise_time_min[currently_used_index]);
+             schedule.times_min_per_day[currently_used_index],
+             schedule.rise_time_min[currently_used_index]);
 
-    if (current_min >=
-            configuration.light.times_min_per_day[currently_used_index] &&
-        configuration.light.times_min_per_day[currently_used_index] +
-                configuration.light.rise_time_min[currently_used_index] >
+    if (current_min >= schedule.times_min_per_day[currently_used_index] &&
+        schedule.times_min_per_day[currently_used_index] +
+                schedule.rise_time_min[currently_used_index] >
             current_min) {
       // We are currently changing to the next intensity level. Calculate the
       // intensity level at the current timepoint.
       const uint8_t last_index =
-          (currently_used_index + configuration.light.nr_light_changes - 1) %
-          configuration.light.nr_light_changes;
-      const uint16_t last_intensity = configuration.light.intensity[last_index];
-      const uint16_t next_intensity =
-          configuration.light.intensity[currently_used_index];
+          (currently_used_index + schedule.nr_light_changes - 1) %
+          schedule.nr_light_changes;
+      const uint16_t last_intensity = schedule.intensity[last_index];
+      const uint16_t next_intensity = schedule.intensity[currently_used_index];
 
       const double seconds_since_last_change =
-          (current_min -
-           configuration.light.times_min_per_day[currently_used_index]) *
+          (current_min - schedule.times_min_per_day[currently_used_index]) *
               60 +
           timeinfo.tm_sec;
       double percent_rise_time_passed = 1.0;
-      if (configuration.light.rise_time_min[currently_used_index] > 0) {
+      if (schedule.rise_time_min[currently_used_index] > 0) {
         percent_rise_time_passed =
             seconds_since_last_change /
-            (configuration.light.rise_time_min[currently_used_index] * 60.0);
+            (schedule.rise_time_min[currently_used_index] * 60.0);
       }
       if (percent_rise_time_passed > 1.0) {
         percent_rise_time_passed = 1.0;
@@ -168,7 +167,7 @@ void light_control_task(void *pvParameters) {
           pdTRUE, pdMS_TO_TICKS(SET_LIGHT_INTENSITY_INTERVAL_S * 1e3));
     } else {
       // wait for next change
-      if (configuration.light.times_min_per_day[currently_used_index] <=
+      if (schedule.times_min_per_day[currently_used_index] <=
               current_min // Current timepoint is in the past. Move to next
           &&
           (currently_used_index != 0 // Special case for first index
@@ -176,19 +175,16 @@ void light_control_task(void *pvParameters) {
            // If we are now smaller than the last change time we wrapped
            // around midnight. Now we are allowed to move to the next
            // index.
-           || current_min < configuration.light.times_min_per_day
-                                [configuration.light.nr_light_changes - 1])) {
+           || current_min <
+                  schedule.times_min_per_day[schedule.nr_light_changes - 1])) {
         // set intensity to current level
-        set_light_intensity(configuration.light.intensity[currently_used_index],
-                            1);
+        set_light_intensity(schedule.intensity[currently_used_index], 1);
         currently_used_index =
-            (currently_used_index + 1) % configuration.light.nr_light_changes;
+            (currently_used_index + 1) % schedule.nr_light_changes;
       }
 
       double wait_time_s =
-          (configuration.light.times_min_per_day[currently_used_index] -
-           current_min) *
-          60;
+          (schedule.times_min_per_day[currently_used_index] - current_min) * 60;
       if (wait_time_s < 0) {
         // Wrap around midnight
         wait_time_s += 24.0 * 60.0 * 60.0;

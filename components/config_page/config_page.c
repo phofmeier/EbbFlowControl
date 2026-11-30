@@ -17,7 +17,8 @@ extern const char config_page_start[] asm("_binary_config_page_html_start");
 extern const char config_page_end[] asm("_binary_config_page_html_end");
 
 static const char *TAG = "config_page";
-TaskHandle_t configuration_task_handle_ = NULL;
+static TaskHandle_t configuration_task_handle_;
+static httpd_handle_t server;
 
 /** URL decode into dst; writes at most dst_cap bytes including trailing NUL. */
 static void urldecode2(char *dst, size_t dst_cap, const char *src) {
@@ -72,16 +73,21 @@ static void replace_placeholder(char *html, const char *placeholder,
 
 // HTTP GET Handler
 static esp_err_t root_get_handler(httpd_req_t *req) {
+  const char *mqtt_uri = configuration.network.mqtt_broker;
+  const char *scheme_end = strstr(mqtt_uri, "://");
+  if (scheme_end) {
+    const char *authority = scheme_end + 3;
+    if (memchr(authority, '@', strcspn(authority, "/?#"))) {
+      mqtt_uri = "";
+    }
+  }
+
   // Estimated length for config values
   const u_int32_t configuration_length =
-      3 + // Board ID length
-      strlen(configuration.network.ssid) +
-      strlen(configuration.network.password) + //
-      40 +                                     // Wifi status length
-      strlen(configuration.network.mqtt_broker) +
-      strlen(configuration.network.mqtt_username) +
-      strlen(configuration.network.mqtt_password) + //
-      40;                                           // MQTT status length
+      3 +                                       // Board ID length
+      strlen(configuration.network.ssid) + 40 + // Wifi status length
+      strlen(mqtt_uri) + strlen(configuration.network.mqtt_username) +
+      40; // MQTT status length
   // cppcheck-suppress [comparePointers, subtractPointers]
   const uint32_t root_len = config_page_end - config_page_start;
   char *html = malloc(root_len + configuration_length + 1);
@@ -98,8 +104,6 @@ static esp_err_t root_get_handler(httpd_req_t *req) {
   sprintf(board_id_str, "%d", configuration.id);
   replace_placeholder(html, "{{board_id}}", board_id_str);
   replace_placeholder(html, "{{ssid}}", configuration.network.ssid);
-  replace_placeholder(html, "{{wifi_password}}",
-                      configuration.network.password);
 
   const char *wifi_status =
       (configuration.network.valid_bits & NETWORK_WIFI_VALID_BIT)
@@ -107,11 +111,9 @@ static esp_err_t root_get_handler(httpd_req_t *req) {
           : "<span style='color: red;'>FAILED</span>";
   replace_placeholder(html, "{{wifi_status}}", wifi_status);
 
-  replace_placeholder(html, "{{mqtt}}", configuration.network.mqtt_broker);
+  replace_placeholder(html, "{{mqtt}}", mqtt_uri);
   replace_placeholder(html, "{{mqtt_username}}",
                       configuration.network.mqtt_username);
-  replace_placeholder(html, "{{mqtt_password}}",
-                      configuration.network.mqtt_password);
   const char *mqtt_status =
       (configuration.network.valid_bits & NETWORK_MQTT_VALID_BIT)
           ? "<span style='color: green;'>OK</span>"
@@ -147,7 +149,8 @@ static esp_err_t set_config_post_handler(httpd_req_t *req) {
     const int ret = httpd_req_recv(req, buf + total, remaining - total);
     if (ret < 0) {
       if (ret == HTTPD_SOCK_ERR_TIMEOUT) {
-        continue;
+        httpd_resp_send_err(req, HTTPD_408_REQ_TIMEOUT, "Request timed out");
+        return ESP_FAIL;
       }
       httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
                           "Failed to receive data");
@@ -160,8 +163,6 @@ static esp_err_t set_config_post_handler(httpd_req_t *req) {
     total += ret;
   }
   buf[total] = '\0';
-
-  ESP_LOGI(TAG, "Received POST data: %s", buf);
 
   // Parse the form data
   char *token = strtok(buf, "&");
@@ -226,50 +227,34 @@ esp_err_t http_404_error_handler(httpd_req_t *req, httpd_err_code_t err) {
   return ESP_OK;
 }
 
-static httpd_handle_t start_webserver(void) {
-  httpd_handle_t server = NULL;
+esp_err_t serve_config_page(TaskHandle_t configuration_task_handle) {
+  configuration_task_handle_ = configuration_task_handle;
+  esp_log_level_set("httpd_uri", ESP_LOG_ERROR);
+  esp_log_level_set("httpd_txrx", ESP_LOG_ERROR);
+  esp_log_level_set("httpd_parse", ESP_LOG_ERROR);
+
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.max_open_sockets = 5;
   config.lru_purge_enable = true;
 
   // Start the httpd server
   ESP_LOGI(TAG, "Starting server on port: '%d'", config.server_port);
-  if (httpd_start(&server, &config) == ESP_OK) {
-    // Set URI handlers
-    ESP_LOGI(TAG, "Registering URI handlers");
-    httpd_register_uri_handler(server, &root);
-    httpd_register_uri_handler(server, &set_config);
-    httpd_register_err_handler(server, HTTPD_404_NOT_FOUND,
-                               http_404_error_handler);
+  const esp_err_t result = httpd_start(&server, &config);
+  if (result != ESP_OK) {
+    return result;
   }
-  return server;
+  ESP_ERROR_CHECK(httpd_register_uri_handler(server, &root));
+  ESP_ERROR_CHECK(httpd_register_uri_handler(server, &set_config));
+  ESP_ERROR_CHECK(httpd_register_err_handler(server, HTTPD_404_NOT_FOUND,
+                                             http_404_error_handler));
+  return ESP_OK;
 }
 
-void serve_config_page(TaskHandle_t configuration_task_handle) {
-  configuration_task_handle_ = configuration_task_handle;
-  /*
-      Turn of warnings from HTTP server as redirecting traffic will yield
-      lots of invalid requests
-  */
-  esp_log_level_set("httpd_uri", ESP_LOG_ERROR);
-  esp_log_level_set("httpd_txrx", ESP_LOG_ERROR);
-  esp_log_level_set("httpd_parse", ESP_LOG_ERROR);
-
-  //   // Initialize networking stack
-  //   ESP_ERROR_CHECK(esp_netif_init());
-
-  //   // Create default event loop needed by the  main app
-  //   ESP_ERROR_CHECK(esp_event_loop_create_default());
-
-  //   // Initialize NVS needed by Wi-Fi
-  //   ESP_ERROR_CHECK(nvs_flash_init());
-
-  //   // Initialise ESP32 in SoftAP mode
-  //   wifi_init_softap();
-
-  //   // Configure DNS-based captive portal, if configured
-  //   dhcp_set_captiveportal_url();
-
-  // Start the server for the first time
-  start_webserver();
+esp_err_t stop_config_page(void) {
+  const esp_err_t result = httpd_stop(server);
+  if (result == ESP_OK) {
+    server = NULL;
+    configuration_task_handle_ = NULL;
+  }
+  return result;
 }

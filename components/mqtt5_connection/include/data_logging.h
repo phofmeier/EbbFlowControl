@@ -14,37 +14,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
-/**
- * @brief Enum for data logging event types.
- *
- */
-enum data_logging_event_type {
-  DATA_LOGGING_EVENT_NEW_DATA = 0,
-  DATA_LOGGING_EVENT_CONNECTED = 1,
-  DATA_LOGGING_EVENT_DISCONNECTED = 2,
-  DATA_LOGGING_EVENT_DATA_PUBLISHED = 3,
-};
-
-/**
- * @brief Struct for data logging events.
- */
-struct data_logging_event_t {
-  enum data_logging_event_type type;
-  int id;
-};
-
-/**
- * @brief Log the free heap size for debugging.
- *
- */
-void log_heap_size();
-
-/**
- * @brief Add new data to the data logging queue.
- *
- * @param topic Topic to which the data is going to be added.
- * @param data Data to be added in cJSON format.
- */
+/* Queue a pump transition without waiting for logging or network I/O. */
 void add_pump_data_item(bool pump_on);
 
 /**

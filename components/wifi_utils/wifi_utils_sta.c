@@ -1,5 +1,4 @@
 #include "wifi_utils_sta.h"
-#include "wifi_utils_sntp.h"
 
 #include "esp_bit_defs.h"
 
@@ -48,6 +47,7 @@ static void event_handler(void *arg, esp_event_base_t event_base,
     esp_wifi_connect();
   } else if (event_base == WIFI_EVENT &&
              event_id == WIFI_EVENT_STA_DISCONNECTED) {
+    xEventGroupClearBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
     if (CONFIG_WIFI_MAXIMUM_RETRY < 0 ||
         s_retry_num < CONFIG_WIFI_MAXIMUM_RETRY) {
       esp_wifi_connect();
@@ -61,6 +61,7 @@ static void event_handler(void *arg, esp_event_base_t event_base,
     ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
     ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
     s_retry_num = 0;
+    xEventGroupClearBits(s_wifi_event_group, WIFI_FAIL_BIT);
     xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
   }
 }
@@ -102,33 +103,37 @@ void wifi_utils_connect() {
   ESP_ERROR_CHECK(esp_wifi_start());
 }
 
-esp_err_t wifi_utils_connect_wifi_blocking() {
-  wifi_utils_connect();
-  /* Waiting until either the connection is established (WIFI_CONNECTED_BIT) or
-   * connection failed for the maximum number of re-tries (WIFI_FAIL_BIT). The
-   * bits are set by event_handler() (see above) */
-  EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
-                                         WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-                                         pdFALSE, pdFALSE, portMAX_DELAY);
+static EventBits_t wait_for_wifi_connection(TickType_t timeout) {
+  const EventBits_t bits = xEventGroupWaitBits(
+      s_wifi_event_group, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT, pdFALSE, pdFALSE,
+      timeout);
+  if (!(bits & (WIFI_CONNECTED_BIT | WIFI_FAIL_BIT))) {
+    ESP_LOGW(TAG, "Timed out waiting for a Wi-Fi IP address");
+    xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
+  }
+  return bits;
+}
 
-  /* xEventGroupWaitBits() returns the bits before the call returned, hence we
-   * can test which event actually happened. */
+esp_err_t wifi_utils_connect_wifi_blocking(TickType_t timeout) {
+  const TickType_t started_at = xTaskGetTickCount();
+  wifi_utils_connect();
+  const TickType_t elapsed = xTaskGetTickCount() - started_at;
+  const EventBits_t bits =
+      wait_for_wifi_connection(elapsed < timeout ? timeout - elapsed : 0);
   if (bits & WIFI_CONNECTED_BIT) {
-    ESP_LOGI(TAG, "connected to ap SSID:%s password:%s",
-             configuration.network.ssid, configuration.network.password);
+    ESP_LOGI(TAG, "Connected to Wi-Fi SSID %s", configuration.network.ssid);
     configuration.network.valid_bits |= NETWORK_WIFI_VALID_BIT;
     save_configuration();
     return ESP_OK;
   }
 
   if (bits & WIFI_FAIL_BIT) {
-    ESP_LOGW(TAG, "Failed to connect to SSID:%s, password:%s",
-             configuration.network.ssid, configuration.network.password);
-  } else {
-    ESP_LOGE(TAG, "UNEXPECTED EVENT");
+    ESP_LOGW(TAG, "Failed to connect to Wi-Fi SSID %s",
+             configuration.network.ssid);
+    return ESP_FAIL;
   }
 
-  return ESP_FAIL;
+  return ESP_ERR_TIMEOUT;
 }
 
 void wifi_utils_check_connection_task(void *pvParameters) {
@@ -142,6 +147,7 @@ void wifi_utils_check_connection_task(void *pvParameters) {
       ESP_LOGI(TAG, "Wifi connection failed. Wait before retrying.");
       vTaskDelay(pdMS_TO_TICKS(CONFIG_WIFI_WAIT_TIME_BETWEEN_RETRY_MS));
       wifi_utils_connect();
+      wait_for_wifi_connection(pdMS_TO_TICKS(WIFI_CONNECTION_TIMEOUT_MS));
     }
   }
 }
